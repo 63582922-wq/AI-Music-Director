@@ -1,0 +1,66 @@
+# Render Blueprint: single-owner AI Music Director deployment.
+# Secrets below are intentionally placeholders. Set them in the Render
+# Dashboard; never put actual keys into this file or the repository.
+services:
+  - type: pserv
+    name: ai-music-director-api
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r app/backend/requirements.txt
+    startCommand: uvicorn app.backend.music_director.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    disk:
+      name: ai-music-director-data
+      mountPath: /var/data/ai-music-director
+      sizeGB: 10
+    envVars:
+      - key: AMD_CREDENTIAL_STORAGE
+        value: environment
+      - key: AMD_DATA_DIR
+        value: /var/data/ai-music-director/projects
+      - key: AMD_AUDIO_DIR
+        value: /var/data/ai-music-director/audio
+      - key: AMD_SOURCE_DIR
+        value: /var/data/ai-music-director/sources
+      - key: AMD_LOG_DIR
+        value: /var/data/ai-music-director/logs
+      - key: AMD_AGENT_PROVIDER
+        value: creative_agent
+      - key: AMD_MINIMAX_M3_MODEL
+        value: MiniMax-M3
+      - key: AMD_DEEPSEEK_MODEL
+        value: deepseek-v4-flash
+      - key: MINIMAX_M3_API_KEY
+        sync: false
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: MINIMAX_TOKEN_PLAN_API_KEY
+        sync: false
+      - key: MUREKA_API_KEY
+        sync: false
+      - key: STABILITY_API_KEY
+        sync: false
+      - key: SUNOAPI_ORG_API_KEY
+        sync: false
+
+  - type: web
+    name: ai-music-director
+    runtime: node
+    plan: starter
+    buildCommand: npm ci --prefix app/frontend && npm run build --prefix app/frontend
+    startCommand: npm run start --prefix app/frontend -- --hostname 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MUSIC_DIRECTOR_API_URL
+        fromService:
+          type: pserv
+          name: ai-music-director-api
+          property: hostport
+      - key: AMD_REQUIRE_ACCESS_TOKEN
+        value: "true"
+      - key: AMD_DEPLOY_ACCESS_TOKEN
+        sync: false

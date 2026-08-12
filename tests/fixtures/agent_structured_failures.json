@@ -1,0 +1,22 @@
+{
+  "extra_fields": {
+    "theme": "结构正确前的草稿",
+    "narrative": "从混乱到澄清",
+    "emotional_thesis": "结构错误不应抹掉创意内容",
+    "keywords": ["结构", "修复"],
+    "non_negotiables": ["不模仿现有作品"],
+    "open_questions": [],
+    "creative_freedoms": ["允许开放转译"],
+    "assumptions_to_challenge": [],
+    "unexpected_internal_notes": {"raw": "must not reach the UI"}
+  },
+  "truncated_json": "{\"theme\":\"被截断的响应\",\"narrative\":",
+  "empty_lyric_section": {
+    "name": "Intro",
+    "role": "intro",
+    "section_type": "vocal",
+    "purpose": "先建立空间，不应该被误标为演唱段",
+    "lyrics": [],
+    "vocal_delivery": "无主唱"
+  }
+}
