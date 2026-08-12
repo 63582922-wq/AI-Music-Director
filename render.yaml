@@ -8,7 +8,6 @@ services:
     plan: starter
     buildCommand: pip install -r app/backend/requirements.txt
     startCommand: uvicorn app.backend.music_director.main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /api/health
     disk:
       name: ai-music-director-data
       mountPath: /var/data/ai-music-director
