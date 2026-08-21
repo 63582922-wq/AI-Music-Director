@@ -39,9 +39,14 @@ MAX_COMPOSITION_CHUNKS = 30
 MAX_PROMPT_CHARACTERS = 4_100
 MAX_LOCAL_COST_USD = Decimal("2.00")
 LEGACY_GENERATION_COMPILER_VERSION = "vocal-naturalness-v1"
-GENERATION_COMPILER_VERSION = "eleven-music-intent-v2"
+PREVIOUS_GENERATION_COMPILER_VERSION = "eleven-music-intent-v2"
+GENERATION_COMPILER_VERSION = "eleven-music-intent-v3"
 ELEVEN_EXECUTABLE_FROZEN_COMPILER_VERSIONS = frozenset(
-    {LEGACY_GENERATION_COMPILER_VERSION, GENERATION_COMPILER_VERSION}
+    {
+        LEGACY_GENERATION_COMPILER_VERSION,
+        PREVIOUS_GENERATION_COMPILER_VERSION,
+        GENERATION_COMPILER_VERSION,
+    }
 )
 
 ELEVEN_MUSIC_RATE_USD_PER_MINUTE = Decimal("0.15")
@@ -247,7 +252,7 @@ def compile_generation_preflight_from_intent(
         rendered_lyrics = [
             line
             for section in intent.lyrics.sections
-            for line in section.lyrics
+            for line in provider_lyric_lines(section.lyrics)
         ]
         emitted = "\n".join(str(chunk.get("text", "")) for chunk in chunks)
         if not rendered_lyrics or any(line not in emitted for line in rendered_lyrics):
@@ -488,9 +493,15 @@ def _intent_identity_styles(
         if _is_english_style(intent.identity.genre)
         else (_controlled_genre_styles(intent.identity.genre) or [""])[0]
     )
-    music_spec = (
-        f"{genre_style}; {intent.identity.bpm} BPM; "
-        f"{intent.identity.key_mode}; {intent.identity.meter}"
+    # Keep the genre independently expressible even when another identity
+    # field contains provider-unsafe text. Rich-text punctuation is normalised
+    # and unsupported key/meter prose cannot cause the whole genre atom to be
+    # filtered from the emitted style list.
+    technical_identity = _controlled_english_styles(
+        (intent.identity.key_mode, intent.identity.meter)
+    )
+    music_spec = "; ".join(
+        [genre_style, f"{intent.identity.bpm} BPM", *technical_identity]
     )
     timbre_parts = [
         "instrumentation featuring " + ", ".join(instruments)
@@ -687,9 +698,30 @@ def _controlled_genre_styles(value: str) -> list[str]:
     autonomous router can safely try another provider before any paid request.
     """
 
-    compact = " ".join(str(value).split())
+    # Provider styles must be ASCII, but English creative text commonly uses
+    # typographic punctuation copied from rich-text editors.  Normalise only
+    # those punctuation code points here at the adapter boundary; this does
+    # not translate arbitrary non-English prose or weaken the controlled
+    # mapping for Chinese genre labels.
+    compact = _normalize_provider_english_punctuation(
+        " ".join(str(value).split())
+    )
+    heuristic_anchor_marker = " / User style anchors:"
+    heuristic_base_styles: list[str] = []
+    if heuristic_anchor_marker in compact:
+        heuristic_base, _separator, anchor_labels = compact.partition(
+            heuristic_anchor_marker
+        )
+        if _is_english_style(heuristic_base):
+            heuristic_base_styles = _english_prompt_fragments(heuristic_base) or [
+                heuristic_base[:180]
+            ]
+        compact = anchor_labels.strip()
     if _is_english_style(compact):
-        return _english_prompt_fragments(compact) or [compact[:180]]
+        return _unique_strings(
+            [*heuristic_base_styles, *(_english_prompt_fragments(compact) or [compact[:180]])],
+            limit=3,
+        )
     mappings: tuple[tuple[tuple[str, ...], str], ...] = (
         (("另类摇滚",), "alternative rock with dynamic guitar-driven contrast"),
         (("独立摇滚",), "indie rock with an original band identity"),
@@ -717,7 +749,7 @@ def _controlled_genre_styles(value: str) -> list[str]:
         for tokens, style in mappings
         if any(token in compact for token in tokens)
     ]
-    return _unique_strings(matches, limit=3)
+    return _unique_strings([*heuristic_base_styles, *matches], limit=3)
 
 
 def _intent_negative_styles(intent: MusicGenerationIntent) -> list[str]:
@@ -741,6 +773,18 @@ def _controlled_requirement_styles(value: str) -> list[str]:
     if _is_english_style(value):
         return _english_prompt_fragments(value)[:2]
     mappings: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("Reviewed sung lyrics must be 中文",), "natural Mandarin prosody with Chinese lyrics"),
+        (("Reviewed sung lyrics must be 英文",), "natural English prosody with English lyrics"),
+        (("Reviewed sung lyrics must be 中英文",), "intentional Mandarin and English code-switching with clear diction"),
+        (("original male lead vocal",), "original male lead vocal"),
+        (("original female lead vocal",), "original female lead vocal"),
+        (("alternating male and female lead vocals",), "alternating male and female lead vocals"),
+        (("演唱歌词语言是：中文",), "natural Mandarin prosody with Chinese lyrics"),
+        (("演唱歌词语言是：英文",), "natural English prosody with English lyrics"),
+        (("演唱歌词语言是：中英文",), "intentional Mandarin and English code-switching with clear diction"),
+        (("男声主唱",), "original male lead vocal"),
+        (("女声主唱",), "original female lead vocal"),
+        (("男女对唱",), "alternating male and female lead vocals"),
         (("服务", "目标"), "honor the stated creative and delivery purpose"),
         (("孤独", "情绪锚点"), "keep loneliness as the primary emotional anchor"),
         (("未来", "情绪锚点"), "keep a restrained sense of futurity as an emotional anchor"),
@@ -756,6 +800,48 @@ def _controlled_requirement_styles(value: str) -> list[str]:
     )
 
 
+_STYLE_ANCHOR_STYLES: tuple[tuple[str, str], ...] = (
+    ("华语叙事流行", "Mandarin narrative pop with conversational verses and a concise memorable chorus hook"),
+    ("都市 R&B", "intimate urban R&B with syncopated drums, elastic bass, colored harmony, and vocal breathing space"),
+    ("独立民谣", "intimate indie folk with concrete storytelling, restrained acoustic texture, and gradual entrances"),
+    ("乐队摇滚", "band-driven rock with propulsive drums and bass, guitar density contrast, retreat, then release"),
+    ("爵士灵感", "jazz-informed harmony with elastic swing or offbeat phrasing and purposeful response lines"),
+    ("国风意象", "contemporary production with a restrained pentatonic motif and one purposeful traditional timbre"),
+    ("嘻哈律动", "hip-hop groove with a clear low-end center, rhythmic space for flow, and a concise returning motif"),
+    ("灵魂 / Neo-Soul", "warm neo-soul with functional color harmony, behind-the-beat pocket, and intimate vocal responses"),
+    ("电子氛围", "atmospheric electronic production shaped by depth, filtering, spectral motion, and one clear motif"),
+    ("舞曲脉冲", "dance pulse with a stable groove, expectation built through breaks or filtering, and audible release"),
+    ("Lo-fi 卧室感", "close warm lo-fi bedroom production with softened drums, subtle grain, and clear musical content"),
+    ("电影叙事", "cinematic narrative development with a returning motif, scene-like transitions, and controlled space"),
+    ("游戏氛围", "layerable game-music atmosphere with a loopable motif, state changes, and a non-final ending"),
+    ("纯器乐留白", "instrumental composition with a repeatable motif, expressive timbre layers, and structural breathing space"),
+    ("原声质感", "natural acoustic production with close performance detail and clear instrument entrances and exits"),
+    ("复古合成器", "focused vintage synthesizer palette with a stable bass or arpeggio pulse and progressive filtering"),
+    ("管弦张力", "orchestral tension built through register and texture expansion, with a purposeful retreat before release"),
+    ("极简制作", "minimal production with few core instruments, precise focus, and structural negative space"),
+    ("克制叙述", "restrained close narration with low-density verses, meaningful pauses, and delayed emotional release"),
+    ("渐进推进", "progressive development where each return adds one audible layer, register, harmony, or groove change"),
+    ("明亮上扬", "bright upward melodic motion, open harmony, and a singable short hook without motivational cliches"),
+    ("暗色张力", "dark low-register tension with suspended harmony, unstable rhythmic space, and delayed resolution"),
+    ("爆发释放", "clear suppression, retreat, then release through simultaneous rhythmic, harmonic, or register change"),
+    # Historical/open API clients used these short labels before the current
+    # catalogue existed. Keep them translatable without treating arbitrary
+    # free-form labels as safe provider instructions.
+    ("摇滚民谣", "folk-rock songwriting with organic acoustic detail and a propulsive live-band release"),
+    ("流行", "accessible pop songwriting with a clear melodic center and purposeful section contrast"),
+    ("抒情", "lyrical melodic writing with emotional restraint, phrasing space, and a controlled release"),
+)
+
+
+def _controlled_style_anchor_style(value: str) -> str:
+    """Translate a catalogue cue without letting arbitrary labels reach Eleven."""
+
+    return next(
+        (style for label, style in _STYLE_ANCHOR_STYLES if label in value),
+        "",
+    )
+
+
 def _emitted_brief_requirement_styles(
     intent: MusicGenerationIntent,
 ) -> list[tuple[str, str]]:
@@ -764,6 +850,12 @@ def _emitted_brief_requirement_styles(
         if requirement.enforcement_surface != "provider_creative":
             continue
         translated = (
+            _controlled_requirement_styles(requirement.statement)
+            if requirement.id in {"lyrics-language", "vocal-preference"}
+            else [style]
+            if requirement.id.startswith("style-tag-")
+            and (style := _controlled_style_anchor_style(requirement.statement))
+            else
             ["ground lyrics and hook in concrete everyday scene details; avoid generic abstract romance"]
             if requirement.id == "skill-lyric-reality-v1"
             else ["repeat and vary the core hook; create a sparse contrast then a later energy release"]
@@ -774,7 +866,7 @@ def _emitted_brief_requirement_styles(
         )
         if translated:
             emitted.append((requirement.id, translated[0]))
-        if len(emitted) == 3:
+        if len(emitted) == 5:
             break
     return emitted
 
@@ -849,6 +941,27 @@ def _eleven_requirement_coverage(
             status = "COMPILED"
             provider_paths = ("composition_plan.chunks[0].positive_styles",)
             reason = "The frozen English creative summary and music identity carry the delivery intent"
+        elif requirement.id in {"lyrics-language", "vocal-preference"}:
+            translated = [emitted_styles[requirement.id]] if requirement.id in emitted_styles else []
+            status = (
+                "COMPILED"
+                if translated and requirement.id == "lyrics-language"
+                else "APPROXIMATE"
+                if translated
+                else "UNSUPPORTED"
+            )
+            provider_paths = (
+                ("composition_plan.chunks[*].positive_styles",)
+                if translated
+                else ()
+            )
+            reason = (
+                "The user-selected language is passed as composition-plan style guidance and reviewed lyric text."
+                if translated and requirement.id == "lyrics-language"
+                else "The user-selected lead-vocal target is passed as composition-plan style guidance; the ordinary API has no fixed singer-identity field."
+                if translated
+                else "The user-selected language or lead-vocal target could not be represented in the current composition plan."
+            )
         else:
             translated = [emitted_styles[requirement.id]] if requirement.id in emitted_styles else []
             status = "COMPILED" if translated else "UNSUPPORTED"
@@ -1678,7 +1791,10 @@ def _map_controlled_phrases(
 
 
 def _english_prompt_fragments(prompt: str) -> list[str]:
-    fragments = re.split(r"[.;\n]+", prompt)
+    fragments = re.split(
+        r"[.;\n]+",
+        _normalize_provider_english_punctuation(prompt),
+    )
     return [
         normalized
         for fragment in fragments
@@ -1691,6 +1807,34 @@ def _english_prompt_fragments(prompt: str) -> list[str]:
 def _is_english_style(value: str) -> bool:
     normalized = " ".join(value.split())
     return bool(normalized and normalized.isascii() and re.search(r"[A-Za-z]", normalized))
+
+
+def _normalize_provider_english_punctuation(value: str) -> str:
+    """Convert harmless rich-text punctuation without translating content."""
+
+    return " ".join(
+        str(value)
+        .translate(
+            str.maketrans(
+                {
+                    "\u00a0": " ",
+                    "\u202f": " ",
+                    "\u2010": "-",
+                    "\u2011": "-",
+                    "\u2012": "-",
+                    "\u2013": "-",
+                    "\u2014": "-",
+                    "\u2212": "-",
+                    "\u2018": "'",
+                    "\u2019": "'",
+                    "\u201c": '"',
+                    "\u201d": '"',
+                    "\u2026": "...",
+                }
+            )
+        )
+        .split()
+    )
 
 
 def _unique_strings(values: Sequence[str] | Any, *, limit: int) -> list[str]:
@@ -1813,6 +1957,7 @@ __all__ = [
     "GenerationPreflightError",
     "GENERATION_COMPILER_VERSION",
     "LEGACY_GENERATION_COMPILER_VERSION",
+    "PREVIOUS_GENERATION_COMPILER_VERSION",
     "LocalGenerationQuote",
     "build_generation_preflight",
     "build_local_quote",

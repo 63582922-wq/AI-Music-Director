@@ -1,8 +1,9 @@
 """A small, explainable vocabulary for user-selected music style cues.
 
 The catalogue intentionally describes listening outcomes and musical mechanisms,
-not artists or works to imitate.  A cue is a soft preference: explicit user
-facts, rights boundaries, and the chosen creation mode always take precedence.
+not artists or works to imitate.  A selected cue is an explicit creative anchor:
+it must remain visible in the plan and provider handoff, while explicit user
+facts, rights boundaries, and the chosen creation mode still take precedence.
 """
 
 from __future__ import annotations
@@ -73,17 +74,18 @@ def resolve_style_cue(label: str) -> StyleCue | None:
 
 
 def describe_style_cue(label: str) -> str:
-    """Return an auditable soft-preference contract for the Agent."""
+    """Return an auditable creative-anchor contract for the Agent."""
 
     cue = resolve_style_cue(label)
     if cue is None:
         return (
-            f"用户提供了开放风格线索“{label}”。先解释它在当前作品中的可听含义，"
-            "再决定节奏、和声、音色和动态；不得把标签本身当作完成的音乐设计。"
+            f"用户选择了开放风格锚点“{label}”。必须先解释它在当前作品中的可听含义，"
+            "再把它落到节奏、和声、音色或动态；不得把标签本身当作完成的音乐设计。"
         )
     mechanisms = "；".join(cue.musical_mechanisms)
     return (
-        f"用户选择的风格线索“{cue.label}”（{cue.family}）是软偏好："
+        f"用户选择的明确创作锚点“{cue.label}”（{cue.family}）必须在创作方案中有可追溯的可听落点："
         f"希望听到{cue.listening_goal}。可执行音乐机制：{mechanisms}。"
-        f"避免：{cue.avoid} 如与用户事实、权利边界或作品类型冲突，以后者为准。"
+        f"避免：{cue.avoid} 允许为了与其他锚点协同而调整实现方式，"
+        "但不得静默忽略；如与用户事实、权利边界或作品类型冲突，以后者为准并说明冲突。"
     )

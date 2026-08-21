@@ -75,6 +75,47 @@ export interface DeterministicAudioAnalysis {
   evidence_boundary: string;
 }
 
+export interface AudioQcReport {
+  version: "audio-qc-v2";
+  level: "FILE_INTACT" | "TECHNICAL_ATTENTION" | "RELEASE_CANDIDATE";
+  file_name: string;
+  file_size_bytes: number;
+  sha256: string;
+  metrics: {
+    codec: string;
+    container: string | null;
+    duration_seconds: number;
+    sample_rate_hz: number;
+    bit_depth: number | null;
+    bitrate_bps: number | null;
+    channels: number;
+    channel_layout: string | null;
+    integrated_lufs: number | null;
+    loudness_range_lu: number | null;
+    true_peak_dbtp: number | null;
+    sample_peak_dbfs: number | null;
+    decoded_sample_count: number | null;
+    clipped_sample_count: number | null;
+    clipped_sample_fraction: number | null;
+    leading_silence_seconds: number | null;
+    trailing_silence_seconds: number | null;
+    spectral_rolloff_hz_p50: number | null;
+    spectral_rolloff_hz_p95: number | null;
+    spectral_bandwidth_proxy_hz: number | null;
+    spectral_bandwidth_method: "p95_of_framewise_85pct_energy_rolloff";
+  };
+  issues: Array<{
+    code: string;
+    severity: "INFO" | "ATTENTION";
+    message: string;
+    observed: number | string | null;
+    threshold: number | string | null;
+  }>;
+  analyzed_at: string;
+  analysis_errors: string[];
+  evidence_boundary: string;
+}
+
 export interface MusicQualityAssessment {
   version: "music-quality-assessment-v1";
   status: "PHYSICAL_PASS" | "PHYSICAL_ATTENTION" | "NOT_ASSESSED";
@@ -329,7 +370,21 @@ export interface ProjectSource {
   lyrics_seed: string | null;
   lyrics_fidelity: LyricsFidelity;
   vocal_direction: string | null;
+  vocal_preference: "agent_decides" | "male_lead" | "female_lead" | "duet";
+  voice_profile_id?: string | null;
   reference_notes: string | null;
+}
+
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  provider: "mureka";
+  provider_voice_id: string;
+  sample_sha256: string;
+  sample_filename: string;
+  rights_confirmed: boolean;
+  created_at: string;
+  status: "ACTIVE" | "REVOKED";
 }
 
 export interface CreativeBrief {
@@ -424,6 +479,41 @@ export interface SongPlan {
   avoid: string[];
   lyric_expression_strategy?: LyricExpressionStrategy | null;
   expression_strategy?: LyricExpressionStrategy | null;
+}
+
+export interface LyricTranslationLine {
+  id: string;
+  section_index: number;
+  line_index: number;
+  section_name: string;
+  section_role: LyricSection["role"];
+  source_text: string;
+  source_line_sha256: string;
+  translated_text: string;
+}
+
+export interface LyricTranslationArtifact {
+  id: string;
+  version: "lyric-translation-v1";
+  project_id: string;
+  run_id: string;
+  song_plan_sha256: string;
+  lyrics_source_sha256: string;
+  source_language: "en";
+  target_language: "zh-CN";
+  lines: LyricTranslationLine[];
+  provider: "minimax_m3" | "deepseek";
+  model: string;
+  prompt_version: string;
+  request_sha256: string;
+  response_sha256: string;
+  input_tokens: number;
+  output_tokens: number;
+  created_at: string;
+  reused_from_translation_id?: string | null;
+  display_only: true;
+  eligible_for_music_generation: false;
+  evidence_boundary: string;
 }
 
 export interface VocalDesign {
@@ -1121,6 +1211,37 @@ export interface CreativeSearchRound {
   completed_at: string | null;
 }
 
+export interface SunoTimestampedLyricSegment {
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  alignment_succeeded: boolean;
+}
+
+export interface SunoLyricsFidelityReport {
+  version: "suno-lyrics-fidelity-v1";
+  status: "MATCHED" | "DEVIATED" | "UNAVAILABLE";
+  provider: "sunoapi_org";
+  provider_task_id: string;
+  provider_audio_id: string;
+  requested_lyrics_sha256: string;
+  provider_prompt_sha256: string | null;
+  provider_prompt_matches_request: boolean | null;
+  requested_line_count: number;
+  actual_segment_count: number;
+  ordered_match_count: number;
+  ordered_coverage_ratio: number;
+  missing_occurrence_count: number;
+  extra_occurrence_count: number;
+  reordered_occurrence_count: number;
+  actual_segments: SunoTimestampedLyricSegment[];
+  provider_alignment_value: number | null;
+  provider_response_sha256: string | null;
+  issues: string[];
+  checked_at: string;
+  evidence_boundary: string;
+}
+
 export interface GenerationTake {
   id: string;
   project_id: string;
@@ -1143,6 +1264,8 @@ export interface GenerationTake {
   sample_rate_hz: number | null;
   channels: number | null;
   bitrate_bps: number | null;
+  audio_qc?: AudioQcReport | null;
+  lyrics_fidelity?: SunoLyricsFidelityReport | null;
   deterministic_audio_analysis: DeterministicAudioAnalysis | null;
   quality_assessment: MusicQualityAssessment | null;
   imported_at: string;
@@ -1340,6 +1463,11 @@ export interface GenerationBatch {
 export interface ResumeGenerationBatchRequest {
   expected_batch_preview_sha256: string;
   authorize: true;
+  continue_after_unknown?: true;
+  acknowledged_unknown_job_ids?: string[];
+  authorized_pending_job_ids?: string[];
+  expected_generation_requests?: number;
+  expected_max_paid_outputs?: number;
 }
 
 export interface GenerationJob {
@@ -1350,7 +1478,7 @@ export interface GenerationJob {
   adapter: GenerationAdapterId;
   provider: GenerationProviderId;
   model_id: GenerationModelId;
-  output_format: "mp3_48000_192" | "mp3_44100_256" | "mp3";
+  output_format: "mp3_48000_192" | "mp3_48000_320" | "mp3_44100_256" | "mp3" | "wav" | "provider_original";
   compiler_version: string;
   vocal_status: "required" | "forbidden" | "undecided";
   duration_mode: GenerationDurationMode;
@@ -1368,6 +1496,7 @@ export interface GenerationJob {
   authorization_binding_version?: "authorization-binding-v1" | "authorization-binding-v2";
   request_payload: Record<string, unknown>;
   payload_sha256?: string;
+  lyrics_sha256?: string | null;
   request_sha256: string;
   local_idempotency_key_hash: string;
   quote: GenerationQuote;
@@ -1626,7 +1755,7 @@ export interface TakeAcceptanceAssessment {
 }
 
 export interface CreativeProject {
-  schema_version: 13;
+  schema_version: 17;
   id: string;
   revision: number;
   status: string;
@@ -1646,6 +1775,7 @@ export interface CreativeProject {
   taste_evidence: TasteEvidence[];
   take_comparisons?: TakeComparisonEvidence[];
   generation_reconciliations: GenerationReconciliationRecord[];
+  lyric_translations: LyricTranslationArtifact[];
 }
 
 export interface ProjectSummary {

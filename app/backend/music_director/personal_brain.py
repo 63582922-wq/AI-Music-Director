@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .generation_route_evidence import SUPPORTED_ADAPTERS
 from .models import (
+    CreateProjectRequest,
     PersonalTasteEvidenceSource,
     PersonalTasteProfile,
     PersonalTasteSignal,
@@ -77,8 +78,10 @@ _SIGNAL_SPECS: tuple[_SignalSpec, ...] = (
         dimension="dynamic_arc",
         title="关键段落需要更明显的起伏",
         statement=(
-            "暂定偏好：保留克制段落，但让副歌、桥段或关键转折出现可感知的能量、密度、"
-            "配器或演唱力度变化，避免全曲平均铺开。它是可挑战的软偏好，不是每首歌都必须做大高潮。"
+            "暂定偏好：保留克制与释放之间的动态层次，在当前作品真正需要的关键转折处"
+            "形成可感知的能量、密度、配器或演唱力度变化，避免全曲平均铺开。"
+            "具体段落、结构和实现机制完全由当前项目决定；它是可挑战的软偏好，"
+            "也不是每首作品都必须做大幅度动态。"
         ),
         boundary="只依据用户在多个真实项目中重复写出的‘太平/没有起伏/情绪不足’；不判断音频是否好听。",
         matches=lambda source: _low_or_unscored(source)
@@ -362,11 +365,14 @@ def work_order_context_from_profile(
     *,
     preference_capacity: int,
     evidence_capacity: int,
+    request: CreateProjectRequest | None = None,
 ) -> tuple[list[WorkOrderPreference], list[WorkOrderEvidence]]:
     preferences: list[WorkOrderPreference] = []
     evidence: list[WorkOrderEvidence] = []
     for signal in profile.signals:
         if signal.status != "ACTIVE" or not signal.applied_to_new_runs:
+            continue
+        if not _signal_is_relevant_to_request(signal.id, request):
             continue
         if len(preferences) >= preference_capacity or len(evidence) >= evidence_capacity:
             break
@@ -395,6 +401,55 @@ def work_order_context_from_profile(
             )
         )
     return preferences, evidence
+
+
+_PIANO_REQUEST_MARKERS = re.compile(
+    r"(?:钢琴|琴键|键盘琴?|电钢|rhodes|electric\s+piano|acoustic\s+piano|piano|\bkeys\b)",
+    re.IGNORECASE,
+)
+_HOOK_REQUEST_MARKERS = re.compile(
+    r"(?:副歌|记忆点|旋律钩子|抓耳|hook|chorus|refrain)",
+    re.IGNORECASE,
+)
+
+
+def _request_creative_text(request: CreateProjectRequest) -> str:
+    scalar_fields = (
+        request.title,
+        request.inspiration,
+        request.intent,
+        request.vocal_direction,
+        request.reference_notes,
+    )
+    return "\n".join(
+        [str(value) for value in scalar_fields if value]
+        + [str(value) for value in request.keywords]
+        + [str(value) for value in request.style_tags]
+    )
+
+
+def _signal_is_relevant_to_request(
+    signal_id: str,
+    request: CreateProjectRequest | None,
+) -> bool:
+    """Admit a global taste signal only when the current project can use it.
+
+    ``None`` deliberately preserves the historical internal/test behavior.
+    New and revised Work Orders pass their frozen source request explicitly.
+    """
+
+    if request is None:
+        return True
+    if signal_id == "piano-melody-v1":
+        return bool(_PIANO_REQUEST_MARKERS.search(_request_creative_text(request)))
+    if signal_id == "memorable-chorus-v1":
+        return bool(_HOOK_REQUEST_MARKERS.search(_request_creative_text(request)))
+    if signal_id == "vocal-naturalness-v1":
+        return not (
+            request.creation_mode == "instrumental_music"
+            or request.vocals == "instrumental"
+        )
+    return True
 
 
 __all__ = [

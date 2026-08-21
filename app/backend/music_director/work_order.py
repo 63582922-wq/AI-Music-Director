@@ -59,6 +59,15 @@ VOCAL_MODE_ZH = {
     "undecided": "人声角色待定",
 }
 
+VOCAL_PREFERENCE_ZH = {
+    "agent_decides": "由 Agent 决定是否以及如何设计主唱",
+    "male_lead": "男声主唱",
+    "female_lead": "女声主唱",
+    "duet": "男女对唱",
+}
+
+LYRICS_LANGUAGE_CHOICES = frozenset({"中文", "英文", "中英文"})
+
 
 def uses_vocals(request: CreateProjectRequest) -> bool:
     return bool(
@@ -66,6 +75,7 @@ def uses_vocals(request: CreateProjectRequest) -> bool:
         or request.vocals == "vocal"
         or request.lyrics_seed
         or request.vocal_direction
+        or request.vocal_preference != "agent_decides"
     )
 
 
@@ -526,6 +536,26 @@ def _hard_constraints(
                 rationale="工作流不得违背用户明确选择，擅自增加或删除人声。",
             )
         )
+    if request.lyrics_language in LYRICS_LANGUAGE_CHOICES and uses_vocals(request):
+        constraints.append(
+            WorkOrderConstraint(
+                id="lyrics-language",
+                statement=f"已确认的演唱歌词语言是：{request.lyrics_language}。",
+                category="delivery",
+                source="project_field",
+                rationale="歌词语言、语流与咬字必须贯穿方案及 Provider 交接，不能只作为页面标签。",
+            )
+        )
+    if request.vocal_preference != "agent_decides":
+        constraints.append(
+            WorkOrderConstraint(
+                id="vocal-preference",
+                statement=f"用户希望的主唱表现是：{VOCAL_PREFERENCE_ZH[request.vocal_preference]}。这是演唱倾向，不是现实歌手身份、声音克隆或逐句分配保证。",
+                category="delivery",
+                source="project_field",
+                rationale="当前普通生成接口以歌词和提示词传递主唱倾向；产品必须记录其可控边界。",
+            )
+        )
     if request.lyrics_seed and request.lyrics_fidelity == "preserve_exact":
         parsed_lyrics = parse_lyrics_seed(request.lyrics_seed, project_title=request.title)
         preservation_rule = (
@@ -606,6 +636,7 @@ def _soft_preferences(
             id=f"style-tag-{index}",
             statement=describe_style_cue(tag),
             source="project_field",
+            challengeable=False,
         )
         for index, tag in enumerate(request.style_tags, start=1)
     )
@@ -623,6 +654,14 @@ def _soft_preferences(
                 id="vocal-direction",
                 statement=request.vocal_direction,
                 source="user",
+            )
+        )
+    if request.lyrics_language not in LYRICS_LANGUAGE_CHOICES:
+        preferences.append(
+            WorkOrderPreference(
+                id="lyrics-language-open",
+                statement="歌词语言由 Agent 依据用户材料、作品用途和可唱性决定；方案必须明确实际采用的语言。",
+                source="project_field",
             )
         )
     if request.lyrics_seed and request.lyrics_fidelity == "preserve_meaning":

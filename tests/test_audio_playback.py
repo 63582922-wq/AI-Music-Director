@@ -1,5 +1,7 @@
 import asyncio
+import json
 import wave
+import zipfile
 from io import BytesIO
 from pathlib import Path
 
@@ -77,6 +79,69 @@ def test_registered_take_audio_supports_full_inline_and_download(tmp_path: Path)
     assert metadata.headers["content-length"] == str(len(content))
     assert metadata.headers["accept-ranges"] == "bytes"
     assert metadata.headers["content-disposition"].startswith("inline;")
+
+
+def test_release_package_preserves_registered_original_and_lineage(tmp_path: Path) -> None:
+    original_service = main.service
+    release_service, take_id, content = _service_with_take(tmp_path)
+    project = release_service.repository.list()[0]
+    take = project.takes[0]
+    main.service = release_service
+    try:
+        with TestClient(main.app) as client:
+            response = client.post(
+                f"/api/projects/{project.id}/takes/{take_id}/release-package",
+                json={
+                    "expected_take_sha256": take.sha256,
+                    "release_title": "试听成品",
+                    "rights_holder": "测试权利人",
+                    "composer": "测试作曲者",
+                    "lyricist": None,
+                    "performer": "纯音乐",
+                    "intended_platforms": ["netease_cloud_music", "qq_music"],
+                    "commercial_rights_attested": True,
+                    "source_rights_attested": True,
+                },
+            )
+    finally:
+        main.service = original_service
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/zip")
+    assert response.headers["content-disposition"].startswith("attachment;")
+    with zipfile.ZipFile(BytesIO(response.content)) as package:
+        assert package.read(f"原始音频/{take.filename}") == content
+        manifest = json.loads(package.read("发行证据/manifest.json"))
+    assert manifest["audio_original"]["sha256"] == take.sha256
+    assert manifest["audio_original"]["original_bytes_preserved"] is True
+    assert manifest["creative_lineage"]["run_id"] == take.run_id
+    assert manifest["boundary"].startswith("This is a creator-supplied evidence package")
+
+
+def test_release_package_rejects_stale_take_binding_without_writing(tmp_path: Path) -> None:
+    original_service = main.service
+    release_service, take_id, _ = _service_with_take(tmp_path)
+    project = release_service.repository.list()[0]
+    main.service = release_service
+    try:
+        with TestClient(main.app) as client:
+            response = client.post(
+                f"/api/projects/{project.id}/takes/{take_id}/release-package",
+                json={
+                    "expected_take_sha256": "0" * 64,
+                    "release_title": "试听成品",
+                    "rights_holder": "测试权利人",
+                    "composer": "测试作曲者",
+                    "intended_platforms": ["douyin_soda"],
+                    "commercial_rights_attested": True,
+                    "source_rights_attested": True,
+                },
+            )
+    finally:
+        main.service = original_service
+
+    assert response.status_code == 409
+    assert release_service.repository.get(project.id).revision == project.revision
 
 
 def test_registered_take_audio_supports_browser_byte_ranges(tmp_path: Path) -> None:
@@ -381,7 +446,12 @@ def test_four_layer_acceptance_requires_time_evidence_and_can_accept_matching_ta
             )
             assert physical.status_code == 200, physical.text
             assert physical.json()["deterministic_audio_analysis"]["analyzer_version"] == "1.0.0"
+            assert physical.json()["audio_qc"]["level"] == "TECHNICAL_ATTENTION"
+            assert physical.json()["audio_qc"]["metrics"]["integrated_lufs"] is not None
+            assert physical.json()["audio_qc"]["metrics"]["true_peak_dbtp"] is not None
             with_physical = client.get(f"/api/projects/{project.id}").json()
+            persisted_take = next(item for item in with_physical["takes"] if item["id"] == take.id)
+            assert persisted_take["audio_qc"]["sha256"] == take.sha256
             deterministic = [
                 item
                 for item in with_physical["audio_evidence"]

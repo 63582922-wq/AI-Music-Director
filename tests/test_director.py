@@ -3,7 +3,11 @@ from pydantic import ValidationError
 
 from app.backend.music_director.director import HeuristicMusicEngine
 from app.backend.music_director.models import CreateProjectRequest
-from app.backend.music_director.quality import QualityGateError, validate_direction_outputs
+from app.backend.music_director.quality import (
+    QualityGateError,
+    contains_named_existing_work_reference,
+    validate_direction_outputs,
+)
 
 
 def algorithm_ocean_request() -> CreateProjectRequest:
@@ -284,6 +288,36 @@ def test_named_work_guard_does_not_block_original_acoustic_comparison() -> None:
     )
 
     validate_direction_outputs(request, run.outputs)
+
+
+def test_named_work_guard_does_not_treat_pronunciation_examples_as_titles() -> None:
+    """Regression for project d49903e8: ``light`` is a vowel example, not a work."""
+
+    assert not contains_named_existing_work_reference(
+        "Vowels rounded and warm, especially on open sounds like 'light' and 'room'"
+    )
+
+
+@pytest.mark.parametrize(
+    "unsafe_prompt",
+    [
+        "Make the whole track like 'Thriller'.",
+        "Make the whole track like 'light'.",
+    ],
+)
+def test_named_work_guard_keeps_title_like_track_instructions_blocked(
+    unsafe_prompt: str,
+) -> None:
+    request = algorithm_ocean_request()
+    run = HeuristicMusicEngine().direct("00000000-0000-0000-0000-000000000008", request)
+    assert run.outputs.generation_package is not None
+    run.outputs.generation_package.prompt_en = unsafe_prompt
+
+    with pytest.raises(
+        QualityGateError,
+        match="named_existing_work_reference_instruction",
+    ):
+        validate_direction_outputs(request, run.outputs)
 
 
 def test_quality_guard_checks_named_work_inside_negative_guidance() -> None:

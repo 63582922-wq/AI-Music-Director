@@ -20,6 +20,7 @@ from app.backend.music_director.models import (
     CreativeStance,
     GenerationPackage,
     GenerationTake,
+    HookDynamicEvidence,
     MusicCompilation,
     MusicDirectionDecision,
     RevisionAssessment,
@@ -530,7 +531,16 @@ def test_user_plan_revision_runs_without_parent_critic_and_never_generates_music
                 ),
             ),
             MusicCompilation: _compilation(baseline).model_copy(
-                update={"arrangement": ArrangementPlan(sections=revised_arrangement)}
+                update={
+                    "arrangement": ArrangementPlan(sections=revised_arrangement),
+                    "hook_dynamic": HookDynamicEvidence(
+                        hook_entry_section="Narrative Turn",
+                        hook_return_section="Conflict Field",
+                        contrast_section="Afterimage",
+                        contrast_mechanism="结尾收束并保留空间后，再用短暂推进形成对比。",
+                        release_mechanism="推进段恢复核心动机与中层声部，但继续保持克制。",
+                    ),
+                }
             ),
             CreativeBrief: baseline.creative_brief,
             MusicDirectionDecision: MusicDirectionDecision(

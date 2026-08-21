@@ -77,7 +77,14 @@ class _JobFacts(BaseModel):
     adapter: Literal["eleven_music", "minimax_music", "mureka_music", "stable_audio", "sunoapi_org"]
     provider: Literal["elevenlabs", "minimax", "mureka", "stability", "sunoapi_org"]
     model_id: Literal["music_v2", "music-3.0", "music-2.6", "auto", "stable-audio-3", "V4", "V4_5", "V4_5PLUS", "V4_5ALL", "V5", "V5_5"]
-    output_format: Literal["mp3_48000_192", "mp3_44100_256", "mp3"]
+    output_format: Literal[
+        "mp3_48000_192",
+        "mp3_48000_320",
+        "mp3_44100_256",
+        "mp3",
+        "wav",
+        "provider_original",
+    ]
     request_payload: dict[str, object]
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -197,7 +204,14 @@ class UnknownSubmissionReconciliation(_FrozenContract):
     adapter: Literal["eleven_music", "minimax_music", "mureka_music", "stable_audio", "sunoapi_org"]
     provider: Literal["elevenlabs", "minimax", "mureka", "stability", "sunoapi_org"]
     model_id: Literal["music_v2", "music-3.0", "music-2.6", "auto", "stable-audio-3", "V4", "V4_5", "V4_5PLUS", "V4_5ALL", "V5", "V5_5"]
-    output_format: Literal["mp3_48000_192", "mp3_44100_256", "mp3"]
+    output_format: Literal[
+        "mp3_48000_192",
+        "mp3_48000_320",
+        "mp3_44100_256",
+        "mp3",
+        "wav",
+        "provider_original",
+    ]
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     local_idempotency_key_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -297,7 +311,14 @@ class GenerationReconciliationRecord(_FrozenContract):
     adapter: Literal["eleven_music", "minimax_music", "mureka_music", "stable_audio", "sunoapi_org"]
     provider: Literal["elevenlabs", "minimax", "mureka", "stability", "sunoapi_org"]
     model_id: Literal["music_v2", "music-3.0", "music-2.6", "auto", "stable-audio-3", "V4", "V4_5", "V4_5PLUS", "V4_5ALL", "V5", "V5_5"]
-    output_format: Literal["mp3_48000_192", "mp3_44100_256", "mp3"]
+    output_format: Literal[
+        "mp3_48000_192",
+        "mp3_48000_320",
+        "mp3_44100_256",
+        "mp3",
+        "wav",
+        "provider_original",
+    ]
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     local_idempotency_key_hash: str = Field(pattern=r"^[0-9a-f]{64}$")

@@ -99,6 +99,19 @@ _NAMED_EXISTING_WORK_PATTERNS = (
     ),
 )
 
+_LEXICAL_EXAMPLE_CONTEXT = re.compile(
+    r"\b(?:words?|terms?|vowels?|syllables?|consonants?|phonemes?|"
+    r"pronunciation|pronounced|open\s+sounds?)\b[^.\n]{0,64}$",
+    re.IGNORECASE,
+)
+_WORK_REFERENCE_CONTEXT = re.compile(
+    r"\b(?:song|track|theme|score|soundtrack|album|film|movie|game|work|title)\b",
+    re.IGNORECASE,
+)
+_LOWERCASE_LEXICAL_EXAMPLE = re.compile(
+    r"(?i:like)\s+[\"'\u201c\u2018]([a-z][a-z'\u2019-]{0,31})[\"'\u201d\u2019]$"
+)
+
 _CJK_CHARACTER = re.compile(r"[\u3400-\u9fff]")
 _WORD = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9']+")
 _EMPTY_ABSTRACTION_TERMS = {
@@ -223,7 +236,24 @@ def contains_named_existing_work_reference(
     """
 
     projected = _mask_user_source_title_provenance(text, trusted_source_titles)
-    return any(pattern.search(projected) for pattern in _NAMED_EXISTING_WORK_PATTERNS)
+    for pattern in _NAMED_EXISTING_WORK_PATTERNS:
+        for match in pattern.finditer(projected):
+            # A vocal-design note such as ``open sounds like 'light'`` is a
+            # pronunciation example, not a request to reproduce a named work.
+            # Keep the exemption deliberately narrow: one lowercase lexical
+            # item, explicit language/phonetics context on the same line, and
+            # no nearby song/work vocabulary.  Named titles and general
+            # ``make the track like ...`` instructions remain blocked.
+            matched_text = match.group(0)
+            left_context = projected[max(0, match.start() - 96) : match.start()]
+            if (
+                _LOWERCASE_LEXICAL_EXAMPLE.fullmatch(matched_text)
+                and _LEXICAL_EXAMPLE_CONTEXT.search(left_context)
+                and not _WORK_REFERENCE_CONTEXT.search(left_context)
+            ):
+                continue
+            return True
+    return False
 
 
 def _lyric_line_is_overdense(line: str) -> bool:
@@ -365,7 +395,11 @@ def validate_direction_outputs(
     if package:
         if package.adapter_mode != "manual_only" or package.generation_status != "NOT_CONNECTED":
             failures.append("external_generation_boundary_changed")
-        explicit_vocals = request.creation_mode == "vocal_song" or request.vocals == "vocal"
+        explicit_vocals = (
+            request.creation_mode == "vocal_song"
+            or request.vocals == "vocal"
+            or request.vocal_preference != "agent_decides"
+        )
         explicit_instrumental = (
             request.creation_mode == "instrumental_music"
             or request.vocals == "instrumental"
@@ -409,6 +443,16 @@ def validate_direction_outputs(
                     for line in section.lyrics
                     if line.strip()
                 ]
+                if request.lyrics_language in {"中文", "英文", "中英文"}:
+                    joined_lyrics = "\n".join(lyric_lines)
+                    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", joined_lyrics))
+                    has_latin = bool(re.search(r"[A-Za-z]", joined_lyrics))
+                    if (
+                        (request.lyrics_language == "中文" and not has_cjk)
+                        or (request.lyrics_language == "英文" and (not has_latin or has_cjk))
+                        or (request.lyrics_language == "中英文" and not (has_cjk and has_latin))
+                    ):
+                        failures.append("song_plan_lyrics_language_mismatch")
                 # Density, abstraction, section count and hook style are
                 # aesthetic evidence for the Critic.  They are not hard
                 # admission requirements for a creative direction.

@@ -69,9 +69,14 @@ def test_historical_direction_outputs_without_stance_stay_readable_and_complete(
 def test_source_prompt_makes_open_image_material_an_atmosphere_not_an_unproven_story() -> None:
     payload = json.loads(OpenAIAgentEngine._source_prompt(_request(), []))
     contract = payload["creative_stance_contract"]
+    priority = payload["creative_priority_contract"]
 
     assert "atmosphere_first" in contract["default_for_open_image_material"]
     assert "relationships" in contract["default_for_open_image_material"]
     assert "Agent's proposal" in contract["agent_proposal"]
     assert "explicit user statements" in contract["observed_evidence"]
-
+    assert priority["priority_order"][1] == (
+        "current project selected style cues and supplied creative material"
+    )
+    assert "not a decorative label" in priority["selected_style_cues"]
+    assert "fixed instrument" in priority["personal_taste_boundary"]

@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
+from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 
 from .audio_assets import AudioAssetError, AudioAssetStore
 from .audio_evidence import AudioEvidenceContractError, validate_audio_evidence_candidate
+from .audio_qc import analyze_audio_qc
 from .agent_engine import (
     AgentEngineUnavailableError,
     AgentStageError,
@@ -49,6 +51,7 @@ from .eleven_music_adapter import (
 )
 from .generation import (
     ELEVEN_MUSIC_RATE_USD_PER_MINUTE,
+    ELEVEN_EXECUTABLE_FROZEN_COMPILER_VERSIONS,
     GENERATION_COMPILER_VERSION,
     GenerationPreflightError,
     canonical_sha256,
@@ -64,6 +67,7 @@ from .generation_route_evidence import (
 )
 from .minimax_generation import (
     MINIMAX_COMPILER_VERSION,
+    MINIMAX_EXECUTABLE_FROZEN_COMPILER_VERSIONS,
 )
 from .minimax_music_adapter import (
     MiniMaxMusicAdapter,
@@ -77,6 +81,7 @@ from .minimax_music_adapter import (
 )
 from .mureka_music_adapter import (
     MUREKA_COMPILER_VERSION,
+    MUREKA_LEGACY_COMPILER_VERSION,
     MUREKA_MODEL_ID,
     MUREKA_PAID_OUTPUTS_PER_TASK,
     MurekaMusicAdapter,
@@ -95,6 +100,7 @@ from .minimax_vision_adapter import MiniMaxVisionAdapter
 from .minimax_m3_engine import MiniMaxM3AgentEngine
 from .stable_audio_adapter import (
     STABLE_AUDIO_COMPILER_VERSION,
+    STABLE_AUDIO_LEGACY_COMPILER_VERSION,
     STABLE_AUDIO_MODEL_ID,
     StableAudioAdapter,
     StableAudioAmbiguousSubmissionError,
@@ -106,6 +112,7 @@ from .stable_audio_adapter import (
 )
 from .sunoapi_adapter import (
     SUNOAPI_COMPILER_VERSION,
+    SUNOAPI_LEGACY_COMPILER_VERSION,
     SunoApiAdapter,
     SunoApiAmbiguousSubmissionError,
     SunoApiAssetDownloadError,
@@ -113,13 +120,33 @@ from .sunoapi_adapter import (
     SunoApiError,
     SunoApiGenerationResult,
     SunoApiInvalidResponseError,
+    SunoApiLyricsEvidenceError,
     SunoApiRecoveryRequiredError,
     SunoApiRejectedError,
+    SunoApiTimestampedLyrics,
     SunoApiTrackAudio,
     SunoApiVerificationError,
 )
+from .suno_lyrics_fidelity import (
+    LyricsFidelityInputError,
+    compare_suno_lyrics,
+)
 from .media_health import audit_registered_file
 from .music_quality import assess_music_quality
+from .lyrics_translation import (
+    LyricsTranslationContractError,
+    generate_translation,
+    is_english_song_plan,
+    lyric_source_records,
+    lyrics_source_sha256,
+    reuse_translation,
+    song_plan_sha256,
+)
+from .release_package import (
+    ReleasePackageArtifact,
+    ReleasePackageError,
+    build_release_package as build_release_zip,
+)
 from .revision_source import source_for_user_revision
 from .revision_manifest import (
     RevisionManifestNoEffectError,
@@ -149,6 +176,7 @@ from .models import (
     AutonomousGenerationPreview,
     AutonomousGenerationPreviewRequest,
     AudioEvidenceMarker,
+    AudioQcReport,
     AudioSourceRightsBasis,
     BindSunoApiTaskIdRequest,
     ChangeManifest,
@@ -176,6 +204,7 @@ from .models import (
     GenerationJob,
     GenerationJobError,
     GenerationBatch,
+    GenerationBatchContinuationAuthorization,
     GenerationBatchPreview,
     GenerationBatchPreviewRequest,
     GenerationBatchRouteBinding,
@@ -187,6 +216,7 @@ from .models import (
     ProviderBenchmarkSnapshot,
     GenerationQuote,
     GenerationTake,
+    LyricTranslationArtifact,
     MediaHealthEntry,
     MediaHealthReport,
     DeletePreview,
@@ -202,6 +232,7 @@ from .models import (
     SearchRoleExecution,
     SelectGenerationBatchTakeRequest,
     SelectRunRequest,
+    ResumeGenerationBatchRequest,
     RunPreflightRequest,
     RunPreflightConfirmation,
     RunRevisionPreflightRequest,
@@ -210,9 +241,12 @@ from .models import (
     UserRevisionPreflightRequest,
     RetryGenerationVerificationRequest,
     RevalidateQuarantinedAudioRequest,
+    ReleasePackageRequest,
     StageBudgetForecast,
     StageFailureCapsule,
     StartRunRequest,
+    SunoLyricsFidelityReport,
+    SunoTimestampedLyricSegment,
     TasteEvidence,
     TaskGraphNode,
     TakeEvaluation,
@@ -222,6 +256,7 @@ from .models import (
     UpdateCreativeSourceRequest,
     UpdatePersonalTasteSignalRequest,
 )
+from .voice_profiles import VoiceProfile, VoiceProfileStore
 from .personal_brain import (
     PersonalTasteControlStore,
     build_personal_taste_profile,
@@ -294,18 +329,22 @@ READ_ONLY_VERIFICATION_RETRY_CODES = frozenset(
 )
 
 
-EXECUTABLE_ELEVEN_COMPILER_VERSIONS = frozenset(
-    {"vocal-naturalness-v1", GENERATION_COMPILER_VERSION}
+EXECUTABLE_ELEVEN_COMPILER_VERSIONS = ELEVEN_EXECUTABLE_FROZEN_COMPILER_VERSIONS
+EXECUTABLE_MINIMAX_COMPILER_VERSIONS = (
+    MINIMAX_EXECUTABLE_FROZEN_COMPILER_VERSIONS
 )
-EXECUTABLE_MINIMAX_COMPILER_VERSIONS = frozenset(
-    {"minimax-music-tokenplan-v2", MINIMAX_COMPILER_VERSION}
+EXECUTABLE_MUREKA_COMPILER_VERSIONS = frozenset(
+    {MUREKA_LEGACY_COMPILER_VERSION, MUREKA_COMPILER_VERSION}
 )
-EXECUTABLE_MUREKA_COMPILER_VERSIONS = frozenset({MUREKA_COMPILER_VERSION})
-EXECUTABLE_STABLE_AUDIO_COMPILER_VERSIONS = frozenset({STABLE_AUDIO_COMPILER_VERSION})
-EXECUTABLE_SUNOAPI_COMPILER_VERSIONS = frozenset({SUNOAPI_COMPILER_VERSION})
+EXECUTABLE_STABLE_AUDIO_COMPILER_VERSIONS = frozenset(
+    {STABLE_AUDIO_LEGACY_COMPILER_VERSION, STABLE_AUDIO_COMPILER_VERSION}
+)
+EXECUTABLE_SUNOAPI_COMPILER_VERSIONS = frozenset(
+    {SUNOAPI_LEGACY_COMPILER_VERSION, SUNOAPI_COMPILER_VERSION}
+)
 
 LOCAL_QUARANTINE_REVALIDATION_ADAPTERS = frozenset(
-    {"eleven_music", "minimax_music", "mureka_music", "stable_audio"}
+    {"eleven_music", "minimax_music", "stable_audio"}
 )
 LOCAL_QUARANTINE_REVALIDATION_ERROR_CODES = frozenset(
     {"PHYSICAL_AUDIO_VALIDATION_FAILED", "PROVIDER_DURATION_METADATA_MISMATCH"}
@@ -397,6 +436,50 @@ class GenerationProviderUnavailableError(RuntimeError):
     pass
 
 
+_GENERATION_ROUTE_LABELS = {
+    "eleven_music": "Eleven Music",
+    "minimax_music": "MiniMax",
+    "mureka_music": "Mureka",
+    "stable_audio": "Stable Audio",
+    "sunoapi_org": "Suno",
+}
+
+
+def _direct_generation_route_failure(
+    incompatible: list[tuple[str, str]],
+) -> str:
+    """Explain a zero-call routing failure without blaming the composition."""
+
+    compiler_failures: list[str] = []
+    true_boundaries: list[str] = []
+    for adapter, code in incompatible:
+        label = _GENERATION_ROUTE_LABELS.get(adapter, adapter)
+        if (
+            "PROJECTION_LOSS" in code
+            or "PROMPT_BUDGET" in code
+            or "STYLE_LIMIT" in code
+        ):
+            compiler_failures.append(label)
+            continue
+        if code == "STABLE_AUDIO_VOCAL_UNSUPPORTED":
+            true_boundaries.append("Stable Audio 不支持完整人声歌")
+            continue
+        true_boundaries.append(f"{label} 不支持当前方案")
+
+    clauses = ["没有提交，也没有扣费。"]
+    if compiler_failures:
+        clauses.append(
+            "、".join(dict.fromkeys(compiler_failures))
+            + " 的提示词编译失败；这是系统问题，作品无需修改。"
+        )
+    if true_boundaries:
+        clauses.append("；".join(dict.fromkeys(true_boundaries)) + "。")
+    clauses.append(
+        "系统会自动处理可压缩的信息；只有模型真的不支持人声、语言或时长时，才需要改作品。"
+    )
+    return "".join(clauses)
+
+
 @dataclass(frozen=True)
 class _SunoApiPreservation:
     take_ids: tuple[str, ...] = ()
@@ -433,6 +516,7 @@ class MusicDirectorService:
         sunoapi_adapter: SunoApiAdapter | None = None,
         provider_verification_store: ProviderVerificationEvidenceStore | None = None,
         personal_taste_control_store: PersonalTasteControlStore | None = None,
+        voice_profile_store: VoiceProfileStore | None = None,
     ):
         self.repository = repository
         self.heuristic_engine = heuristic_engine or HeuristicMusicEngine()
@@ -449,6 +533,12 @@ class MusicDirectorService:
             "minimax_m3": self.minimax_m3_engine,
             "creative_agent": self.creative_agent_engine,
         }
+        self._lyrics_translation_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._repository_integrity_status = "NOT_CHECKED"
+        # /api/health must stay a cheap process/readiness probe.  A full media
+        # audit parses every registered audio file and remains available via
+        # /api/media-health; health only reports the latest explicit audit.
+        self._last_registered_media_audit_status: str | None = None
         self.audio_store = audio_store or AudioAssetStore(repository.root.parent / "audio")
         self.source_store = source_store or SourceAssetStore(repository.root.parent / "sources")
         self.reference_audio_store = reference_audio_store or ReferenceAudioStore(
@@ -476,12 +566,60 @@ class MusicDirectorService:
                 repository.root / "_brain" / "personal-taste-controls.json"
             )
         )
+        self.voice_profile_store = voice_profile_store or VoiceProfileStore(
+            repository.root.parent / "voice-profiles.json"
+        )
         # Keep the legacy adapter injectable for historical tests and frozen
         # evidence. Production source analysis now uses the same MiniMax-M3
         # model as the creative Agent primary.
         self.minimax_vision_adapter = minimax_vision_adapter
         self.source_multimodal_adapter = minimax_vision_adapter or self.minimax_m3_engine
         self._source_analysis_lock = asyncio.Lock()
+
+    def list_voice_profiles(self) -> list[VoiceProfile]:
+        return [profile for profile in self.voice_profile_store.list() if profile.status == "ACTIVE"]
+
+    async def create_mureka_voice_profile(
+        self,
+        *,
+        name: str,
+        sample_filename: str,
+        sample_bytes: bytes,
+        rights_confirmed: bool,
+    ) -> VoiceProfile:
+        if not rights_confirmed:
+            raise ValueError("创建声音前必须确认你拥有录音和声音的使用权")
+        if not name.strip():
+            raise ValueError("请给这个声音起一个名字")
+        if len(sample_bytes) > 10 * 1024 * 1024:
+            raise ValueError("声音样本必须小于 10 MB")
+        suffix = Path(sample_filename).suffix.lower()
+        if suffix not in {".mp3", ".m4a"}:
+            raise ValueError("声音样本请使用 MP3 或 M4A")
+        provider_voice_id = await self.mureka_music_adapter.clone_vocal(
+            sample_filename=sample_filename,
+            sample_bytes=sample_bytes,
+            description=name,
+        )
+        return self.voice_profile_store.add(
+            name=name,
+            provider_voice_id=provider_voice_id,
+            sample_filename=sample_filename,
+            sample_bytes=sample_bytes,
+            rights_confirmed=rights_confirmed,
+        )
+
+    def revoke_voice_profile(self, profile_id: str) -> VoiceProfile:
+        return self.voice_profile_store.remove(profile_id)
+
+    def validate_voice_profile_for_source(self, profile_id: str | None) -> None:
+        if profile_id is None:
+            return
+        profile = self.voice_profile_store.get(profile_id)
+        if profile is None or profile.status != "ACTIVE":
+            raise ValueError("选择的声音不存在或已停用")
+        if profile.provider != "mureka":
+            raise ValueError("当前保存的声音只能用于其对应的音乐服务")
 
     def personal_taste_profile(self) -> PersonalTasteProfile:
         return build_personal_taste_profile(
@@ -504,13 +642,18 @@ class MusicDirectorService:
         )
         return self.personal_taste_profile()
 
-    def _personalize_work_order(self, work_order):
+    def _personalize_work_order(
+        self,
+        work_order,
+        request: CreateProjectRequest | None = None,
+    ):
         """Add only active, user-correctable listening preferences to a new order."""
 
         preferences, evidence = work_order_context_from_profile(
             self.personal_taste_profile(),
             preference_capacity=max(0, 24 - len(work_order.soft_preferences)),
             evidence_capacity=max(0, 20 - len(work_order.evidence)),
+            request=request,
         )
         if not preferences or not evidence:
             return work_order
@@ -522,6 +665,7 @@ class MusicDirectorService:
         )
 
     def create_project(self, request: CreateProjectRequest) -> CreativeProject:
+        self.validate_voice_profile_for_source(request.voice_profile_id)
         now = datetime.now(timezone.utc)
         project = CreativeProject(
             id=str(uuid4()),
@@ -534,6 +678,7 @@ class MusicDirectorService:
         return self.repository.save(project)
 
     def update_project(self, project_id: str, request: UpdateProjectRequest) -> CreativeProject:
+        self.validate_voice_profile_for_source(request.source.voice_profile_id)
         def update(project: CreativeProject) -> CreativeProject:
             if project.revision != request.expected_revision:
                 raise ProjectRevisionConflictError(
@@ -832,7 +977,7 @@ class MusicDirectorService:
             created_at=compiled_at,
             contract_version="v2",
         )
-        work_order = self._personalize_work_order(work_order)
+        work_order = self._personalize_work_order(work_order, project.source)
         work_order_hash = work_order_sha256(work_order)
         active_source_ids = [asset.id for asset in active_sources]
         preflight_id = self._run_preflight_id(
@@ -911,7 +1056,7 @@ class MusicDirectorService:
                     created_at=work_order_created_at,
                     contract_version="v2",
                 )
-                work_order = self._personalize_work_order(work_order)
+                work_order = self._personalize_work_order(work_order, project.source)
                 work_order_hash = work_order_sha256(work_order)
                 creative_contract = build_creative_contract(project.source, active_sources, work_order)
                 creative_contract_hash = creative_contract_sha256(creative_contract)
@@ -1549,7 +1694,7 @@ class MusicDirectorService:
             created_at=compiled_at,
             contract_version="v2",
         )
-        work_order = self._personalize_work_order(work_order)
+        work_order = self._personalize_work_order(work_order, source)
         if request.instruction or deterministic_quality_failures:
             frozen_questions = [
                 *(
@@ -1808,7 +1953,7 @@ class MusicDirectorService:
                 created_at=work_order_created_at,
                 contract_version="v2",
             )
-            work_order = self._personalize_work_order(work_order)
+            work_order = self._personalize_work_order(work_order, source)
             if request.instruction or deterministic_quality_failures:
                 frozen_questions = [
                     *(
@@ -3091,6 +3236,17 @@ class MusicDirectorService:
                 }
             )
             self._replace_generation_job(latest, reopened)
+            # This is still the exact frozen request.  It merely crossed the
+            # read-only account-verification boundary again, so expose the
+            # batch as ready for one explicit resume confirmation.  Do not
+            # submit it here and do not revive unrelated rejected routes.
+            for batch in latest.generation_batches:
+                if reopened.id not in batch.job_ids:
+                    continue
+                batch.status = "AUTHORIZED"
+                batch.pause_code = None
+                batch.pause_message = None
+                batch.updated_at = now
             latest.updated_at = now
             return reopened
 
@@ -3713,6 +3869,8 @@ class MusicDirectorService:
         project_id: str,
         batch_id: str,
         job_id: str,
+        *,
+        continuation_authorization_id: str | None = None,
     ) -> tuple[GenerationJob, bool]:
         """Claim one frozen route using the batch's original authorization time."""
 
@@ -3721,7 +3879,363 @@ class MusicDirectorService:
             job_id,
             self._generation_execution_request(job),
             authorized_batch=(project_id, batch_id),
+            continuation_authorization_id=continuation_authorization_id,
         )
+
+    @staticmethod
+    def _generation_batch_continuation_request_seed(
+        *,
+        project_id: str,
+        batch_id: str,
+        batch_preview_sha256: str,
+        acknowledged_unknown_job_ids: list[str],
+        authorized_pending_job_ids: list[str],
+        authorized_generation_requests: int,
+        authorized_max_paid_outputs: int,
+    ) -> dict[str, object]:
+        return {
+            "version": "generation-batch-continuation-request-v1",
+            "project_id": project_id,
+            "batch_id": batch_id,
+            "batch_preview_sha256": batch_preview_sha256,
+            "acknowledged_unknown_job_ids": acknowledged_unknown_job_ids,
+            "authorized_pending_job_ids": authorized_pending_job_ids,
+            "authorized_generation_requests": authorized_generation_requests,
+            "authorized_max_paid_outputs": authorized_max_paid_outputs,
+        }
+
+    @staticmethod
+    def _generation_batch_continuation_authorization_seed(
+        *,
+        authorization_id: str,
+        project_id: str,
+        batch_id: str,
+        batch_preview_sha256: str,
+        acknowledged_unknown_job_ids: list[str],
+        authorized_pending_job_ids: list[str],
+        authorized_generation_requests: int,
+        authorized_max_paid_outputs: int,
+        request_sha256: str,
+        authorized_at: datetime,
+    ) -> dict[str, object]:
+        return {
+            "version": "generation-batch-continuation-authorization-v1",
+            "id": authorization_id,
+            "project_id": project_id,
+            "batch_id": batch_id,
+            "batch_preview_sha256": batch_preview_sha256,
+            "acknowledged_unknown_job_ids": acknowledged_unknown_job_ids,
+            "authorized_pending_job_ids": authorized_pending_job_ids,
+            "authorized_generation_requests": authorized_generation_requests,
+            "authorized_max_paid_outputs": authorized_max_paid_outputs,
+            "request_sha256": request_sha256,
+            "authorized_at": authorized_at.isoformat(),
+        }
+
+    @staticmethod
+    def _find_generation_batch_continuation_authorization(
+        batch: GenerationBatch,
+        authorization_id: str,
+    ) -> GenerationBatchContinuationAuthorization:
+        authorization = next(
+            (
+                item
+                for item in batch.continuation_authorizations
+                if item.id == authorization_id
+            ),
+            None,
+        )
+        if authorization is None:
+            raise GenerationJobConflictError(
+                "这次继续操作没有对应的持久化确认，已停止提交"
+            )
+        return authorization
+
+    def _assert_generation_batch_continuation_scope(
+        self,
+        project: CreativeProject,
+        batch: GenerationBatch,
+        authorization: GenerationBatchContinuationAuthorization,
+        *,
+        require_initial_pending_match: bool,
+    ) -> list[GenerationJob]:
+        """Revalidate the exact persisted allow-list at a provider-call boundary."""
+
+        try:
+            authorization = GenerationBatchContinuationAuthorization.model_validate(
+                authorization.model_dump(mode="json")
+            )
+        except ValidationError as exc:
+            raise GenerationJobConflictError(
+                "继续授权记录完整性校验失败，已停止提交"
+            ) from exc
+        if (
+            authorization.project_id != project.id
+            or authorization.batch_id != batch.id
+            or batch.project_id != project.id
+            or authorization.batch_preview_sha256 != batch.batch_preview_sha256
+        ):
+            raise GenerationJobConflictError(
+                "继续授权与原项目或批次不一致，已停止提交"
+            )
+        jobs = [self._find_generation_job(project, job_id) for job_id in batch.job_ids]
+        jobs_by_id = {job.id: job for job in jobs}
+        if len(jobs_by_id) != len(batch.job_ids):
+            raise GenerationJobConflictError("原生成批次的任务集合不完整，已停止提交")
+        routes_by_job_id = {route.job_id: route for route in batch.routes}
+        if set(routes_by_job_id) != set(jobs_by_id):
+            raise GenerationJobConflictError("原生成批次的路线集合不完整，已停止提交")
+        unknown_job_ids = sorted(
+            job.id for job in jobs if job.status == "UNKNOWN_SUBMISSION"
+        )
+        if unknown_job_ids != authorization.acknowledged_unknown_job_ids:
+            raise GenerationReconciliationError(
+                "生成任务的未知状态集合已变化；需要重新确认后才能继续其他服务",
+                code="GENERATION_BATCH_CONTINUATION_SCOPE_CHANGED",
+            )
+        authorized_ids = set(authorization.authorized_pending_job_ids)
+        if any(job_id not in jobs_by_id for job_id in authorized_ids):
+            raise GenerationJobConflictError(
+                "继续授权包含不属于原批次的任务，已停止提交"
+            )
+        pending_job_ids = sorted(
+            job.id for job in jobs if job.status == "AWAITING_AUTHORIZATION"
+        )
+        if require_initial_pending_match:
+            if pending_job_ids != authorization.authorized_pending_job_ids:
+                raise GenerationJobConflictError(
+                    "尚未提交任务集合已变化；请刷新后重新确认"
+                )
+        elif any(job_id not in authorized_ids for job_id in pending_job_ids):
+            raise GenerationJobConflictError(
+                "检测到未包含在继续白名单中的待提交任务，已停止提交"
+            )
+        submitting_outside_allowlist = [
+            job.id
+            for job in jobs
+            if job.status == "SUBMITTING" and job.id not in authorized_ids
+        ]
+        if submitting_outside_allowlist:
+            raise GenerationJobConflictError(
+                "检测到未包含在继续白名单中的执行中任务，已停止提交"
+            )
+        authorized_jobs = [jobs_by_id[job_id] for job_id in authorized_ids]
+        for job in authorized_jobs:
+            route = routes_by_job_id[job.id]
+            if (
+                route.payload_sha256 != job.payload_sha256
+                or route.max_paid_outputs != (job.quote.max_paid_outputs or 1)
+            ):
+                raise GenerationJobConflictError(
+                    "继续授权中的任务与原批次路线不一致，已停止提交"
+                )
+        authorized_outputs = sum(
+            routes_by_job_id[job.id].max_paid_outputs for job in authorized_jobs
+        )
+        if (
+            authorization.authorized_generation_requests != len(authorized_ids)
+            or authorization.authorized_max_paid_outputs != authorized_outputs
+        ):
+            raise GenerationJobConflictError(
+                "继续授权的请求数或输出上限与原批次不一致，已停止提交"
+            )
+        request_seed = self._generation_batch_continuation_request_seed(
+            project_id=project.id,
+            batch_id=batch.id,
+            batch_preview_sha256=batch.batch_preview_sha256,
+            acknowledged_unknown_job_ids=authorization.acknowledged_unknown_job_ids,
+            authorized_pending_job_ids=authorization.authorized_pending_job_ids,
+            authorized_generation_requests=(
+                authorization.authorized_generation_requests
+            ),
+            authorized_max_paid_outputs=authorization.authorized_max_paid_outputs,
+        )
+        if canonical_sha256(request_seed) != authorization.request_sha256:
+            raise GenerationJobConflictError("继续授权请求校验失败，已停止提交")
+        return jobs
+
+    def authorize_generation_batch_continuation(
+        self,
+        project_id: str,
+        batch_id: str,
+        request: ResumeGenerationBatchRequest,
+    ) -> GenerationBatchContinuationAuthorization:
+        """Persist one exact, idempotent permission to skip frozen UNKNOWN jobs."""
+
+        if not request.continue_after_unknown:
+            raise GenerationJobConflictError("这不是 UNKNOWN 后继续操作")
+        acknowledged_unknown_job_ids = sorted(request.acknowledged_unknown_job_ids)
+        authorized_pending_job_ids = sorted(request.authorized_pending_job_ids)
+        expected_generation_requests = request.expected_generation_requests
+        expected_max_paid_outputs = request.expected_max_paid_outputs
+        if expected_generation_requests is None or expected_max_paid_outputs is None:
+            raise GenerationJobConflictError("继续授权缺少请求数或输出数量确认")
+        request_seed = self._generation_batch_continuation_request_seed(
+            project_id=project_id,
+            batch_id=batch_id,
+            batch_preview_sha256=request.expected_batch_preview_sha256,
+            acknowledged_unknown_job_ids=acknowledged_unknown_job_ids,
+            authorized_pending_job_ids=authorized_pending_job_ids,
+            authorized_generation_requests=expected_generation_requests,
+            authorized_max_paid_outputs=expected_max_paid_outputs,
+        )
+        request_sha256 = canonical_sha256(request_seed)
+
+        def persist(
+            project: CreativeProject,
+        ) -> GenerationBatchContinuationAuthorization:
+            batch = next(
+                (item for item in project.generation_batches if item.id == batch_id),
+                None,
+            )
+            if batch is None:
+                raise GenerationJobNotFoundError(batch_id)
+            if batch.batch_preview_sha256 != request.expected_batch_preview_sha256:
+                raise GenerationJobConflictError(
+                    "这次继续操作与原生成批次不一致，已停止提交"
+                )
+            existing = next(
+                (
+                    item
+                    for item in batch.continuation_authorizations
+                    if item.request_sha256 == request_sha256
+                ),
+                None,
+            )
+            if existing is not None:
+                self._assert_generation_batch_continuation_scope(
+                    project,
+                    batch,
+                    existing,
+                    require_initial_pending_match=False,
+                )
+                return existing
+            jobs = [
+                self._find_generation_job(project, job_id) for job_id in batch.job_ids
+            ]
+            if any(job.status == "SUBMITTING" for job in jobs):
+                raise GenerationJobConflictError(
+                    "这批音乐已有任务正在提交，不能扩大继续范围"
+                )
+            current_unknown_job_ids = sorted(
+                job.id for job in jobs if job.status == "UNKNOWN_SUBMISSION"
+            )
+            current_pending_jobs = [
+                job for job in jobs if job.status == "AWAITING_AUTHORIZATION"
+            ]
+            current_pending_job_ids = sorted(job.id for job in current_pending_jobs)
+            if not current_unknown_job_ids:
+                raise GenerationJobConflictError(
+                    "当前批次没有结果未知的任务，请使用普通继续操作"
+                )
+            if not current_pending_jobs:
+                raise GenerationJobConflictError("当前批次没有尚未提交的任务")
+            if current_unknown_job_ids != acknowledged_unknown_job_ids:
+                raise GenerationJobConflictError(
+                    "确认的未知任务与服务器记录不一致，已停止提交"
+                )
+            if current_pending_job_ids != authorized_pending_job_ids:
+                raise GenerationJobConflictError(
+                    "确认的待提交任务与服务器记录不一致，已停止提交"
+                )
+            current_generation_requests = len(current_pending_jobs)
+            current_max_paid_outputs = sum(
+                job.quote.max_paid_outputs or 1 for job in current_pending_jobs
+            )
+            if (
+                current_generation_requests != expected_generation_requests
+                or current_max_paid_outputs != expected_max_paid_outputs
+            ):
+                raise GenerationJobConflictError(
+                    "确认的请求数或最大输出数与服务器记录不一致，已停止提交"
+                )
+            now = datetime.now(timezone.utc)
+            authorization_id = str(uuid4())
+            authorization_seed = (
+                self._generation_batch_continuation_authorization_seed(
+                    authorization_id=authorization_id,
+                    project_id=project.id,
+                    batch_id=batch.id,
+                    batch_preview_sha256=batch.batch_preview_sha256,
+                    acknowledged_unknown_job_ids=acknowledged_unknown_job_ids,
+                    authorized_pending_job_ids=authorized_pending_job_ids,
+                    authorized_generation_requests=current_generation_requests,
+                    authorized_max_paid_outputs=current_max_paid_outputs,
+                    request_sha256=request_sha256,
+                    authorized_at=now,
+                )
+            )
+            authorization = GenerationBatchContinuationAuthorization(
+                id=authorization_id,
+                project_id=project.id,
+                batch_id=batch.id,
+                batch_preview_sha256=batch.batch_preview_sha256,
+                acknowledged_unknown_job_ids=acknowledged_unknown_job_ids,
+                authorized_pending_job_ids=authorized_pending_job_ids,
+                authorized_generation_requests=current_generation_requests,
+                authorized_max_paid_outputs=current_max_paid_outputs,
+                request_sha256=request_sha256,
+                authorized_at=now,
+                authorization_sha256=canonical_sha256(authorization_seed),
+            )
+            batch.continuation_authorizations.append(authorization)
+            batch.updated_at = now
+            project.updated_at = now
+            return authorization
+
+        authorization = self.repository.mutate(project_id, persist)
+        self.validate_generation_batch_continuation(
+            project_id,
+            batch_id,
+            continuation_authorization_id=authorization.id,
+        )
+        return authorization
+
+    def validate_generation_batch_continuation(
+        self,
+        project_id: str,
+        batch_id: str,
+        *,
+        continuation_authorization_id: str,
+    ) -> GenerationBatchContinuationAuthorization:
+        project = self.repository.get(project_id)
+        batch = next(
+            (item for item in project.generation_batches if item.id == batch_id),
+            None,
+        )
+        if batch is None:
+            raise GenerationJobNotFoundError(batch_id)
+        authorization = self._find_generation_batch_continuation_authorization(
+            batch,
+            continuation_authorization_id,
+        )
+        jobs = self._assert_generation_batch_continuation_scope(
+            project,
+            batch,
+            authorization,
+            require_initial_pending_match=False,
+        )
+        adapters = {
+            "eleven_music": self.eleven_music_adapter,
+            "minimax_music": self.minimax_music_adapter,
+            "mureka_music": self.mureka_music_adapter,
+            "stable_audio": self.stable_audio_adapter,
+            "sunoapi_org": self.sunoapi_adapter,
+        }
+        allowlist = set(authorization.authorized_pending_job_ids)
+        missing = [
+            job.adapter
+            for job in jobs
+            if job.id in allowlist
+            and job.status == "AWAITING_AUTHORIZATION"
+            and not adapters[job.adapter].credentials_available()
+        ]
+        if missing:
+            raise GenerationProviderUnavailableError(
+                "remaining generation provider credential is unavailable: "
+                + ", ".join(missing)
+            )
+        return authorization
 
     def validate_generation_batch_resume(
         self,
@@ -3774,6 +4288,8 @@ class MusicDirectorService:
         self,
         project_id: str,
         batch_id: str,
+        *,
+        continuation_authorization_id: str | None = None,
     ) -> tuple[GenerationBatch, bool]:
         """Mark a validated batch worker as active before its first provider claim."""
 
@@ -3786,11 +4302,40 @@ class MusicDirectorService:
                 raise GenerationJobNotFoundError(batch_id)
             jobs = [self._find_generation_job(project, job_id) for job_id in batch.job_ids]
             if any(job.status == "UNKNOWN_SUBMISSION" for job in jobs):
-                raise GenerationReconciliationError(
-                    "有一项音乐任务的提交结果仍不确定；必须先核对原任务",
-                    code="GENERATION_BATCH_UNKNOWN_SUBMISSION",
+                if continuation_authorization_id is None:
+                    raise GenerationReconciliationError(
+                        "有一项音乐任务的提交结果仍不确定；必须先核对原任务",
+                        code="GENERATION_BATCH_UNKNOWN_SUBMISSION",
+                    )
+                authorization = (
+                    self._find_generation_batch_continuation_authorization(
+                        batch,
+                        continuation_authorization_id,
+                    )
                 )
-            if not any(job.status == "AWAITING_AUTHORIZATION" for job in jobs):
+                self._assert_generation_batch_continuation_scope(
+                    project,
+                    batch,
+                    authorization,
+                    require_initial_pending_match=False,
+                )
+                allowed_pending = set(authorization.authorized_pending_job_ids)
+                has_pending = any(
+                    job.status == "AWAITING_AUTHORIZATION"
+                    and job.id in allowed_pending
+                    for job in jobs
+                )
+            else:
+                if continuation_authorization_id is not None:
+                    raise GenerationJobConflictError(
+                        "未知任务集合已变化；这份继续授权不能再次使用"
+                    )
+                has_pending = any(
+                    job.status == "AWAITING_AUTHORIZATION" for job in jobs
+                )
+            if not has_pending:
+                return batch, False
+            if batch.status == "RUNNING":
                 return batch, False
             batch.status = "RUNNING"
             batch.pause_code = None
@@ -3839,6 +4384,8 @@ class MusicDirectorService:
         self,
         project_id: str,
         batch_id: str,
+        *,
+        continuation_authorization_id: str | None = None,
     ) -> GenerationBatch:
         """Execute an authorized batch sequentially and stop on ambiguity.
 
@@ -3861,13 +4408,44 @@ class MusicDirectorService:
                 self._find_generation_job(project, job_id) for job_id in batch.job_ids
             ]
             if any(job.status == "UNKNOWN_SUBMISSION" for job in jobs):
-                return self.refresh_generation_batch_status(project_id, batch_id)
+                if continuation_authorization_id is None:
+                    return self.refresh_generation_batch_status(project_id, batch_id)
+                try:
+                    authorization = (
+                        self._find_generation_batch_continuation_authorization(
+                            batch,
+                            continuation_authorization_id,
+                        )
+                    )
+                    self._assert_generation_batch_continuation_scope(
+                        project,
+                        batch,
+                        authorization,
+                        require_initial_pending_match=False,
+                    )
+                except (
+                    GenerationJobConflictError,
+                    GenerationReconciliationError,
+                ):
+                    return self.refresh_generation_batch_status(project_id, batch_id)
+                allowed_pending_job_ids = set(
+                    authorization.authorized_pending_job_ids
+                )
+            else:
+                if continuation_authorization_id is not None:
+                    return self.refresh_generation_batch_status(project_id, batch_id)
+                allowed_pending_job_ids = {job.id for job in jobs}
             # An existing SUBMITTING job belongs to another live worker or survived a
             # process interruption.  Never execute it again from a new batch worker.
             if any(job.status == "SUBMITTING" for job in jobs):
                 return self.refresh_generation_batch_status(project_id, batch_id)
             pending = next(
-                (job for job in jobs if job.status == "AWAITING_AUTHORIZATION"),
+                (
+                    job
+                    for job in jobs
+                    if job.status == "AWAITING_AUTHORIZATION"
+                    and job.id in allowed_pending_job_ids
+                ),
                 None,
             )
             if pending is None:
@@ -3877,6 +4455,7 @@ class MusicDirectorService:
                 project_id,
                 batch_id,
                 pending.id,
+                continuation_authorization_id=continuation_authorization_id,
             )
             self.refresh_generation_batch_status(project_id, batch_id)
             if not claimed_now:
@@ -3961,6 +4540,10 @@ class MusicDirectorService:
         if package is None:
             raise GenerationJobConflictError("selected run has no generation package")
 
+        saved_voice_id = project.source.voice_profile_id
+        if saved_voice_id:
+            self.validate_voice_profile_for_source(saved_voice_id)
+
         vocal = package.vocal_status
         creation_mode = project.source.creation_mode
         target_seconds = project.source.target_duration_seconds
@@ -3997,7 +4580,7 @@ class MusicDirectorService:
             reasons = ["当前账户已配置 MiniMax Music"]
             if vocal == "required":
                 score += 3
-                reasons.append("当前路线可独立提交已审阅歌词")
+                reasons.append("当前路线可完整提交已审阅歌词；成品仍需逐首核验")
             candidates.append(("minimax_music", score, "music-3.0", reasons))
         if mureka_ready:
             score = 50
@@ -4025,21 +4608,17 @@ class MusicDirectorService:
             reasons = ["当前账户已配置第三方 SunoAPI.org"]
             if vocal == "required":
                 score += 3
-                reasons.append("Custom Mode 可把已审阅歌词作为严格歌词提交")
-            if creation_mode in {
-                "screen_score",
-                "game_score",
-                "functional_music",
-            }:
-                score += 3
-                reasons.append("Agent 可选择强调长曲式结构的 V4.5 系列路线")
-            if creation_mode in {
-                "experimental_sound",
-                "remix_arrangement",
-            }:
-                score += 3
-                reasons.append("Agent 可选择强调音色变化的 V4.5 Plus 路线")
+                reasons.append("Custom Mode 可完整提交已审阅歌词；成品仍需逐首核验")
+            reasons.append("新任务固定使用 V5.5；超过 360 秒会在提交前明确拒绝")
             candidates.append(("sunoapi_org", score, None, reasons))
+        if saved_voice_id:
+            # A provider voice identity is not portable.  Do not silently
+            # degrade to another model and claim the user's voice was used.
+            candidates = [candidate for candidate in candidates if candidate[0] == "mureka_music"]
+            if not candidates:
+                raise GenerationProviderUnavailableError(
+                    "当前作品选择了已保存的 Mureka 声音，但 Mureka 尚未连接。请先连接 Mureka，或清除声音选择。"
+                )
         if not candidates:
             raise GenerationProviderUnavailableError(
                 "当前没有已配置的音乐生成服务。请先在系统设置中配置一个服务，再回到作品确认生成。"
@@ -4162,6 +4741,7 @@ class MusicDirectorService:
                 context=route_context,
                 evaluations=evidence_corpus.evaluations,
                 jobs=evidence_corpus.jobs,
+                lyrics=evidence_corpus.lyrics,
             )
             total_score = round(capability_score + posterior.total_delta, 6)
             reasons = list(capability_reasons)
@@ -4176,6 +4756,11 @@ class MusicDirectorService:
                 reasons.append("暂无可比试听证据，未把供应商宣传当作音质结论")
             if posterior.reliability.evidence_ids:
                 reasons.append("已计入同模型同任务类型的真实交付记录")
+            if posterior.lyrics_fidelity.evidence_ids:
+                if posterior.lyrics_fidelity.score > 0:
+                    reasons.append("同类成品的实际唱词核验提高了这条路线的优先级")
+                elif posterior.lyrics_fidelity.score < 0:
+                    reasons.append("同类成品出现漏唱、重复或乱序，已降低这条路线的优先级")
             evidence = GenerationRouteCandidateEvidence(
                 adapter=adapter,  # type: ignore[arg-type]
                 provider=provider_by_adapter[adapter],  # type: ignore[arg-type]
@@ -4184,9 +4769,16 @@ class MusicDirectorService:
                 capability_score=float(capability_score),
                 quality_posterior=round(posterior.quality.score, 6),
                 reliability_posterior=round(posterior.reliability.score, 6),
+                lyrics_fidelity_posterior=round(
+                    posterior.lyrics_fidelity.score,
+                    6,
+                ),
                 total_score=total_score,
                 quality_evidence_ids=list(posterior.quality.evidence_ids),
                 reliability_evidence_ids=list(posterior.reliability.evidence_ids),
+                lyrics_fidelity_evidence_ids=list(
+                    posterior.lyrics_fidelity.evidence_ids
+                ),
                 reasons=reasons,
             )
             candidate_evidence.append(evidence)
@@ -4272,9 +4864,7 @@ class MusicDirectorService:
                 code="SOURCE_SNAPSHOT_MISMATCH",
             )
         raise GenerationPreflightError(
-            "当前创作方案暂时无法由已配置的音乐服务完整表达。"
-            "Agent 已在本地检查所有可用路线，没有提交、没有扣费；"
-            "请先调整创作方案后再确认生成。",
+            _direct_generation_route_failure(incompatible),
             code="NO_COMPATIBLE_GENERATION_ROUTE",
         )
 
@@ -4468,6 +5058,7 @@ class MusicDirectorService:
             authorization_binding_version="authorization-binding-v2",
             request_payload=deepcopy(projection.payload),
             payload_sha256=projection.payload_sha256,
+            lyrics_sha256=projection.lyrics_sha256,
             request_sha256=bound_request_sha256,
             local_idempotency_key_hash=hashlib.sha256(
                 f"{project.id}:{job_id}:{bound_request_sha256}".encode("utf-8")
@@ -4619,9 +5210,14 @@ class MusicDirectorService:
         request: ExecuteGenerationJobRequest,
         *,
         authorized_batch: tuple[str, str] | None = None,
+        continuation_authorization_id: str | None = None,
     ) -> tuple[GenerationJob, bool]:
         """Claim one job, optionally under a previously persisted batch authorization."""
 
+        if continuation_authorization_id is not None and authorized_batch is None:
+            raise GenerationJobConflictError(
+                "继续授权只能用于其原始生成批次"
+            )
         located = self.get_generation_job(job_id)
         with self.repository.global_generation_lock():
             current = self.get_generation_job(job_id)
@@ -4649,6 +5245,38 @@ class MusicDirectorService:
                     raise GenerationJobConflictError(
                         "生成任务不属于这个已授权批次"
                     )
+                if continuation_authorization_id is None:
+                    batch_jobs = [
+                        self._find_generation_job(batch_project, item)
+                        for item in batch.job_ids
+                    ]
+                    if any(
+                        job.status == "UNKNOWN_SUBMISSION" for job in batch_jobs
+                    ):
+                        raise GenerationReconciliationError(
+                            "有一项音乐任务的提交结果仍不确定；普通继续不会提交后续任务",
+                            code="GENERATION_BATCH_UNKNOWN_SUBMISSION",
+                        )
+                else:
+                    continuation_authorization = (
+                        self._find_generation_batch_continuation_authorization(
+                            batch,
+                            continuation_authorization_id,
+                        )
+                    )
+                    self._assert_generation_batch_continuation_scope(
+                        batch_project,
+                        batch,
+                        continuation_authorization,
+                        require_initial_pending_match=False,
+                    )
+                    if (
+                        current.id
+                        not in continuation_authorization.authorized_pending_job_ids
+                    ):
+                        raise GenerationJobConflictError(
+                            "这个任务不在本次继续授权的白名单中"
+                        )
                 route = next(
                     (item for item in batch.routes if item.job_id == current.id),
                     None,
@@ -4688,6 +5316,47 @@ class MusicDirectorService:
                 self._validate_execution_binding(job, request)
                 if job.status != "AWAITING_AUTHORIZATION":
                     return job, False
+                if authorized_batch is not None:
+                    _, batch_id = authorized_batch
+                    latest_batch = next(
+                        (
+                            item
+                            for item in latest.generation_batches
+                            if item.id == batch_id
+                        ),
+                        None,
+                    )
+                    if latest_batch is None or job.id not in latest_batch.job_ids:
+                        raise GenerationJobConflictError(
+                            "生成任务不属于这个已授权批次"
+                        )
+                    if continuation_authorization_id is None:
+                        if any(
+                            self._find_generation_job(latest, item).status
+                            == "UNKNOWN_SUBMISSION"
+                            for item in latest_batch.job_ids
+                        ):
+                            raise GenerationReconciliationError(
+                                "有一项音乐任务的提交结果仍不确定；普通继续不会提交后续任务",
+                                code="GENERATION_BATCH_UNKNOWN_SUBMISSION",
+                            )
+                    else:
+                        latest_authorization = (
+                            self._find_generation_batch_continuation_authorization(
+                                latest_batch,
+                                continuation_authorization_id,
+                            )
+                        )
+                        self._assert_generation_batch_continuation_scope(
+                            latest,
+                            latest_batch,
+                            latest_authorization,
+                            require_initial_pending_match=False,
+                        )
+                        if job.id not in latest_authorization.authorized_pending_job_ids:
+                            raise GenerationJobConflictError(
+                                "这个任务不在本次继续授权的白名单中"
+                            )
                 run = self._find_run(latest, job.run_id)
                 self._validate_generation_source(latest, run, adapter=job.adapter)
                 if authorization_time >= job.quote.expires_at:
@@ -4800,6 +5469,7 @@ class MusicDirectorService:
                 )[:500],
             )
 
+        provider_content_type = "application/octet-stream"
         try:
             if job.adapter == "sunoapi_org":
                 sunoapi_result = await self.sunoapi_adapter.compose(
@@ -4809,7 +5479,14 @@ class MusicDirectorService:
                         task_id,
                     ),
                 )
-                return self._attach_sunoapi_generation_result(job, sunoapi_result)
+                completed = self._attach_sunoapi_generation_result(job, sunoapi_result)
+                return await self._best_effort_verify_sunoapi_lyrics(
+                    completed,
+                    provider_prompts={
+                        track.song_id: track.provider_prompt
+                        for track in sunoapi_result.tracks
+                    },
+                )
             if job.adapter == "mureka_music":
                 mureka_result = await self.mureka_music_adapter.compose(
                     job.request_payload,
@@ -4817,6 +5494,7 @@ class MusicDirectorService:
                         job,
                         task_id,
                     ),
+                    preferred_output_format=job.output_format,
                 )
                 return self._attach_mureka_generation_result(job, mureka_result)
             if job.adapter == "minimax_music":
@@ -4824,6 +5502,7 @@ class MusicDirectorService:
                     job.request_payload
                 )
                 audio_bytes = minimax_result.audio_bytes
+                provider_content_type = minimax_result.content_type
                 provider_job_id = minimax_result.trace_id
                 provider_reported_duration_ms = minimax_result.provider_duration_ms
                 provider_label = "MiniMax Music"
@@ -4832,14 +5511,17 @@ class MusicDirectorService:
                     job.request_payload
                 )
                 audio_bytes = stable_result.audio_bytes
+                provider_content_type = stable_result.content_type
                 provider_job_id = stable_result.generation_id
                 provider_reported_duration_ms = None
                 provider_label = "Stable Audio"
             else:
                 eleven_result = await self.eleven_music_adapter.compose(
-                    job.request_payload
+                    job.request_payload,
+                    output_format=job.output_format,
                 )
                 audio_bytes = eleven_result.audio_bytes
+                provider_content_type = eleven_result.content_type
                 provider_job_id = eleven_result.song_id
                 provider_reported_duration_ms = None
                 provider_label = "Eleven Music"
@@ -4983,24 +5665,32 @@ class MusicDirectorService:
                     job.project_id,
                     take_id,
                     audio_bytes,
+                    declared_content_type=provider_content_type,
                 )
             elif job.adapter == "mureka_music":
-                metadata = self.audio_store.store_generated_provider_mp3(
+                metadata = self.audio_store.store_generated_provider_audio(
                     job.project_id,
                     take_id,
                     audio_bytes,
                     provider_slug="mureka-music",
+                    expected_codecs=("MP3", "WAV", "FLAC"),
                     expected_sample_rate_hz=None,
                     expected_duration_seconds=None,
+                    declared_content_type=provider_content_type,
                 )
             elif job.adapter == "stable_audio":
-                metadata = self.audio_store.store_generated_provider_mp3(
+                stable_expected_codec = (
+                    "WAV" if job.output_format == "wav" else "MP3"
+                )
+                metadata = self.audio_store.store_generated_provider_audio(
                     job.project_id,
                     take_id,
                     audio_bytes,
                     provider_slug="stable-audio",
+                    expected_codecs=(stable_expected_codec,),
                     expected_sample_rate_hz=44_100,
                     expected_duration_seconds=job.duration_ms / 1000,
+                    declared_content_type=provider_content_type,
                 )
             else:
                 metadata = self.audio_store.store_generated_mp3(
@@ -5008,6 +5698,7 @@ class MusicDirectorService:
                     take_id,
                     audio_bytes,
                     expected_duration_seconds=job.duration_ms / 1000,
+                    declared_content_type=provider_content_type,
                 )
         except AudioAssetError as exc:
             quarantine_path = self.audio_store.quarantine(
@@ -5043,7 +5734,7 @@ class MusicDirectorService:
                     status="VALIDATION_FAILED",
                     code="PROVIDER_DURATION_METADATA_MISMATCH",
                     message=(
-                        f"{provider_label} reported duration does not match the downloaded physical MP3; "
+                        f"{provider_label} reported duration does not match the downloaded physical audio; "
                         "the audio was isolated and no automatic generation retry will occur"
                     ),
                     provider_song_id=provider_job_id,
@@ -5267,7 +5958,7 @@ class MusicDirectorService:
                 )
             ):
                 raise AudioAssetError(
-                    "provider duration metadata still does not match the quarantined MP3"
+                    "provider duration metadata still does not match the quarantined audio"
                 )
         except Exception:
             if metadata is not None:
@@ -5400,20 +6091,23 @@ class MusicDirectorService:
                 audio_bytes,
             )
         if job.adapter == "mureka_music":
-            return self.audio_store.store_generated_provider_mp3(
+            return self.audio_store.store_generated_provider_audio(
                 job.project_id,
                 take_id,
                 audio_bytes,
                 provider_slug="mureka-music",
+                expected_codecs=("MP3", "WAV", "FLAC"),
                 expected_sample_rate_hz=None,
                 expected_duration_seconds=None,
             )
         if job.adapter == "stable_audio":
-            return self.audio_store.store_generated_provider_mp3(
+            stable_expected_codec = "WAV" if job.output_format == "wav" else "MP3"
+            return self.audio_store.store_generated_provider_audio(
                 job.project_id,
                 take_id,
                 audio_bytes,
                 provider_slug="stable-audio",
+                expected_codecs=(stable_expected_codec,),
                 expected_sample_rate_hz=44_100,
                 expected_duration_seconds=job.duration_ms / 1000,
             )
@@ -5484,12 +6178,9 @@ class MusicDirectorService:
         """
 
         located = self.get_generation_job(job_id)
-        if (
-            located.adapter == "mureka_music"
-            and located.compiler_version == MUREKA_COMPILER_VERSION
-        ):
+        if located.adapter == "mureka_music":
             raise GenerationReconciliationError(
-                "Mureka v3 每次任务有两个计费输出，单个文件不能把原任务标记为已完成；"
+                "Mureka 每次任务有两个计费输出，单个文件不能把原任务标记为已完成；"
                 "请使用已保存的任务号继续找回原任务。",
                 code="MUREKA_PAID_OUTPUT_SET_REQUIRED_FOR_RECONCILIATION",
             )
@@ -5815,14 +6506,12 @@ class MusicDirectorService:
                         "verified Take is not bound to the completed generation job"
                     )
                 if (
-                    take.deterministic_audio_analysis is not None
+                    take.audio_qc is not None
+                    and take.deterministic_audio_analysis is not None
                     and take.quality_assessment is not None
                 ):
                     continue
-                if take.deterministic_audio_analysis is None:
-                    self.analyze_take_physical(job.project_id, take_id)
-                else:
-                    self.assess_take_quality(job.project_id, take_id)
+                self.analyze_take_physical(job.project_id, take_id)
             except Exception as exc:
                 logger.warning(
                     "best-effort local analysis failed for verified Take "
@@ -5860,6 +6549,7 @@ class MusicDirectorService:
             expected_size_bytes=take.size_bytes,
         )
         try:
+            physical_path = str(handle.name)
             content = handle.read()
         finally:
             handle.close()
@@ -5868,6 +6558,24 @@ class MusicDirectorService:
                 "physical Take checksum no longer matches its record"
             )
         analysis = self.reference_audio_store.analyze_content(content)
+        audio_qc: AudioQcReport | None = None
+        try:
+            qc_result = analyze_audio_qc(physical_path)
+            audio_qc = AudioQcReport.model_validate(qc_result.to_dict())
+            if (
+                audio_qc.sha256 != take.sha256
+                or audio_qc.file_size_bytes != take.size_bytes
+            ):
+                raise ValueError("audio technical QC does not match the registered Take")
+        except Exception as exc:
+            audio_qc = None
+            logger.warning(
+                "audio technical QC unavailable; preserving prior physical analysis "
+                "project_id=%s take_id=%s error_type=%s",
+                project_id,
+                take_id,
+                exc.__class__.__name__,
+            )
         now = datetime.now(timezone.utc)
 
         def attach(project_latest: CreativeProject) -> GenerationTake:
@@ -5878,9 +6586,12 @@ class MusicDirectorService:
                     raise AudioEvidenceContractError(
                         "physical Take changed before analysis could be saved"
                     )
-                updated = current.model_copy(
-                    update={"deterministic_audio_analysis": analysis}
-                )
+                updates: dict[str, object] = {
+                    "deterministic_audio_analysis": analysis,
+                }
+                if audio_qc is not None:
+                    updates["audio_qc"] = audio_qc
+                updated = current.model_copy(update=updates)
                 project_latest.takes[index] = updated
                 project_latest.audio_evidence = [
                     marker
@@ -6246,11 +6957,180 @@ class MusicDirectorService:
                 return take, handle, size_bytes
         raise TakeNotFoundError(take_id)
 
+    def build_release_package(
+        self,
+        project_id: str,
+        take_id: str,
+        request: ReleasePackageRequest,
+    ) -> ReleasePackageArtifact:
+        """Build a download-only evidence ZIP from one immutable registered Take.
+
+        The method intentionally has no provider, transcoding, or repository
+        mutation path.  It re-verifies the registered bytes before reading them
+        so a package cannot describe a missing or substituted audio file.
+        """
+
+        project = self.repository.get(project_id)
+        take = next((item for item in project.takes if item.id == take_id), None)
+        if take is None:
+            raise TakeNotFoundError(take_id)
+        if take.sha256 != request.expected_take_sha256:
+            raise GenerationJobConflictError(
+                "the selected audio changed; refresh the release details before downloading"
+            )
+        self._require_healthy_take(take)
+        job: GenerationJob | None = None
+        if take.generation_job_id:
+            try:
+                job = self._find_generation_job(project, take.generation_job_id)
+            except GenerationJobNotFoundError as exc:
+                raise ReleasePackageError(
+                    "generated audio has no recoverable provider job lineage"
+                ) from exc
+        handle, size_bytes = self.audio_store.open_registered(
+            take.relative_path,
+            expected_size_bytes=take.size_bytes,
+        )
+        try:
+            content = handle.read()
+        finally:
+            handle.close()
+        if size_bytes != take.size_bytes:
+            raise ReleasePackageError(
+                "registered audio size no longer matches its record"
+            )
+        return build_release_zip(
+            project=project,
+            take=take,
+            job=job,
+            audio_content=content,
+            request=request,
+        )
+
     def get_project(self, project_id: str) -> CreativeProject:
         return self.repository.get(project_id)
 
+    async def create_lyrics_translation(
+        self,
+        project_id: str,
+        run_id: str,
+    ) -> LyricTranslationArtifact:
+        """Create or reuse one display-only Chinese translation.
+
+        The operation is isolated from DirectionRun and GenerationJob state.
+        It may call one text model plus one bounded fallback, but never a music
+        provider. A per-run lock makes repeated UI clicks idempotent.
+        """
+
+        key = (project_id, run_id)
+        lock = self._lyrics_translation_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            project = self.repository.get(project_id)
+            run = self._find_run(project, run_id)
+            if run.status not in {"SUCCEEDED", "NEEDS_REVIEW"}:
+                raise InvalidRunStateError("方案还没有完成，暂时不能生成中文对照。")
+            song_plan = run.outputs.song_plan
+            if song_plan is None:
+                raise LyricsTranslationContractError(
+                    "当前方案没有演唱歌词，因此不需要中文对照。"
+                )
+            if not is_english_song_plan(song_plan):
+                raise LyricsTranslationContractError(
+                    "只有英文演唱方案需要生成中文对照。"
+                )
+            records = lyric_source_records(song_plan)
+            source_sha = lyrics_source_sha256(records)
+            plan_sha = song_plan_sha256(song_plan)
+            existing = next(
+                (
+                    item
+                    for item in reversed(project.lyric_translations)
+                    if item.run_id == run_id
+                    and item.song_plan_sha256 == plan_sha
+                    and item.lyrics_source_sha256 == source_sha
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+            reusable = next(
+                (
+                    item
+                    for item in reversed(project.lyric_translations)
+                    if item.lyrics_source_sha256 == source_sha
+                ),
+                None,
+            )
+            if reusable is not None:
+                artifact = reuse_translation(
+                    source=reusable,
+                    project_id=project_id,
+                    run_id=run_id,
+                    song_plan=song_plan,
+                )
+            else:
+                artifact = await generate_translation(
+                    project_id=project_id,
+                    run_id=run_id,
+                    song_plan=song_plan,
+                    primary=self.minimax_m3_engine,
+                    fallback=self.deepseek_engine,
+                )
+
+            def append(current_project: CreativeProject) -> LyricTranslationArtifact:
+                current_run = self._find_run(current_project, run_id)
+                current_plan = current_run.outputs.song_plan
+                if current_plan is None:
+                    raise LyricsTranslationContractError(
+                        "保存中文对照前方案歌词已不可用，请重新打开该版本。"
+                    )
+                current_records = lyric_source_records(current_plan)
+                if (
+                    song_plan_sha256(current_plan) != artifact.song_plan_sha256
+                    or lyrics_source_sha256(current_records)
+                    != artifact.lyrics_source_sha256
+                ):
+                    raise LyricsTranslationContractError(
+                        "歌词在翻译期间已经变化；没有保存旧版对照，请重试。"
+                    )
+                duplicate = next(
+                    (
+                        item
+                        for item in reversed(current_project.lyric_translations)
+                        if item.run_id == run_id
+                        and item.song_plan_sha256 == artifact.song_plan_sha256
+                        and item.lyrics_source_sha256 == artifact.lyrics_source_sha256
+                    ),
+                    None,
+                )
+                if duplicate is not None:
+                    return duplicate
+                if len(current_project.lyric_translations) >= 100:
+                    raise LyricsTranslationContractError(
+                        "这个项目保存的歌词对照已达到上限，请先归档旧项目。"
+                    )
+                current_project.lyric_translations.append(artifact)
+                current_project.updated_at = datetime.now(timezone.utc)
+                return artifact
+
+            return self.repository.mutate(project_id, append)
+
     def list_projects(self) -> list[CreativeProject]:
         return self.repository.list()
+
+    def assert_repository_storage_ready(self) -> None:
+        self.repository.assert_storage_ready()
+
+    def set_repository_integrity_status(self, status: str) -> None:
+        if status not in {"READY", "FAILED", "NOT_CHECKED"}:
+            raise ValueError("invalid repository integrity status")
+        self._repository_integrity_status = status
+
+    def repository_integrity_status(self) -> str:
+        return self._repository_integrity_status
+
+    def registered_media_health_status(self) -> str:
+        return self._last_registered_media_audit_status or "NOT_CHECKED"
 
     def list_project_summaries(self) -> list[ProjectSummary]:
         summaries: list[ProjectSummary] = []
@@ -6605,7 +7485,7 @@ class MusicDirectorService:
                     )
                 )
         degraded_count = sum(entry.status != "READY" for entry in entries)
-        return MediaHealthReport(
+        report = MediaHealthReport(
             status="DEGRADED" if degraded_count else "READY",
             project_id=project_id,
             checked_at=datetime.now(timezone.utc),
@@ -6614,31 +7494,22 @@ class MusicDirectorService:
             ready_count=len(entries) - degraded_count,
             degraded_count=degraded_count,
         )
+        if project_id is None:
+            self._last_registered_media_audit_status = report.status
+        elif report.status == "DEGRADED":
+            # One bad registered file is enough to invalidate a previous
+            # all-clear.  A project-local READY result cannot prove that the
+            # rest of the repository is healthy, so only a global audit may
+            # restore READY after degradation.
+            self._last_registered_media_audit_status = "DEGRADED"
+        return report
 
     def recover_interrupted_runs(self) -> int:
         count = 0
-        for summary in self.repository.list():
-            # Startup recovery is a state transition, not a repository rewrite
-            # or an eager schema migration.  Skip aggregates with no active
-            # work so a normal restart cannot change every project file's
-            # bytes, timestamp, or audit hash.
-            needs_recovery = (
-                any(run.status in {"QUEUED", "RUNNING"} for run in summary.runs)
-                or any(
-                    search_round.status == "RUNNING"
-                    for search_round in summary.search_rounds
-                )
-                or any(
-                    job.status == "SUBMITTING"
-                    for job in summary.generation_jobs
-                )
-                or any(
-                    batch.status == "RUNNING"
-                    for batch in summary.generation_batches
-                )
-            )
-            if not needs_recovery:
-                continue
+        # Prescan only raw status fields. Completed projects are not expanded
+        # into large model graphs during every process start; each candidate is
+        # still fully validated by repository.mutate before recovery.
+        for project_id in self.repository.recovery_candidate_ids():
 
             def recover(project: CreativeProject) -> int:
                 recovered = 0
@@ -6783,7 +7654,7 @@ class MusicDirectorService:
                     project.updated_at = datetime.now(timezone.utc)
                 return recovered
 
-            count += self.repository.mutate(summary.id, recover)
+            count += self.repository.mutate(project_id, recover)
         return count
 
     def _mark_generation_submitted(self, job: GenerationJob) -> GenerationJob:
@@ -6875,13 +7746,20 @@ class MusicDirectorService:
         *,
         take_id: str,
     ) -> GenerationTake:
-        metadata = self.audio_store.store_generated_provider_mp3(
+        expected_codecs = (
+            (choice.expected_codec,)
+            if choice.expected_codec is not None
+            else ("MP3", "WAV", "FLAC")
+        )
+        metadata = self.audio_store.store_generated_provider_audio(
             job.project_id,
             take_id,
             choice.audio_bytes,
             provider_slug="mureka-music",
+            expected_codecs=expected_codecs,
             expected_sample_rate_hz=None,
             expected_duration_seconds=None,
+            declared_content_type=choice.content_type,
         )
         try:
             if choice.provider_duration_ms is not None:
@@ -6890,7 +7768,7 @@ class MusicDirectorService:
                 tolerance = max(1.5, provider_seconds * 0.05)
                 if abs(physical_seconds - provider_seconds) > tolerance:
                     raise AudioAssetError(
-                        "Mureka duration metadata does not match the downloaded physical MP3"
+                        "Mureka duration metadata does not match the downloaded physical audio"
                     )
             return GenerationTake(
                 id=take_id,
@@ -7261,7 +8139,7 @@ class MusicDirectorService:
             )
         expected_output_count = (
             MUREKA_PAID_OUTPUTS_PER_TASK
-            if job.compiler_version == MUREKA_COMPILER_VERSION
+            if job.compiler_version in EXECUTABLE_MUREKA_COMPILER_VERSIONS
             else job.request_payload.get("n")
             if isinstance(job.request_payload.get("n"), int)
             else None
@@ -7271,6 +8149,7 @@ class MusicDirectorService:
                 job.provider_song_id,
                 vocal_request=bool(job.request_payload.get("lyrics")),
                 expected_output_count=expected_output_count,
+                preferred_output_format=job.output_format,
             )
         except MurekaMusicRecoveryRequiredError as exc:
             preserved = self._preserve_mureka_choices(
@@ -7322,6 +8201,7 @@ class MusicDirectorService:
             provider_slug="sunoapi-org",
             expected_sample_rate_hz=None,
             expected_duration_seconds=None,
+            declared_content_type=track.content_type,
         )
         if track.provider_duration_ms is not None:
             physical_duration_seconds = float(metadata["duration_seconds"])
@@ -7639,6 +8519,304 @@ class MusicDirectorService:
             )
         return self._best_effort_analyze_verified_takes(completed)
 
+    @staticmethod
+    def _sunoapi_unavailable_lyrics_report(
+        job: GenerationJob,
+        take: GenerationTake,
+        *,
+        provider_prompt: str | None,
+        issue: str,
+    ) -> SunoLyricsFidelityReport:
+        """Describe a missing read-only check without weakening the audio result."""
+
+        prompt = job.request_payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or job.lyrics_sha256 is None:
+            raise GenerationJobConflictError(
+                "Suno lyric verification requires the frozen submitted lyrics"
+            )
+        requested = compare_suno_lyrics(prompt, ())
+        provider_prompt_sha256 = (
+            hashlib.sha256(provider_prompt.encode("utf-8")).hexdigest()
+            if isinstance(provider_prompt, str)
+            else None
+        )
+        provider_prompt_matches = (
+            provider_prompt_sha256 == job.lyrics_sha256
+            if provider_prompt_sha256 is not None
+            else None
+        )
+        return SunoLyricsFidelityReport(
+            status="UNAVAILABLE",
+            provider_task_id=job.provider_song_id or "unavailable",
+            provider_audio_id=take.provider_job_id or "unavailable",
+            requested_lyrics_sha256=job.lyrics_sha256,
+            provider_prompt_sha256=provider_prompt_sha256,
+            provider_prompt_matches_request=provider_prompt_matches,
+            requested_line_count=requested.requested_lines,
+            actual_segment_count=0,
+            ordered_match_count=0,
+            ordered_coverage_ratio=0,
+            missing_occurrence_count=0,
+            extra_occurrence_count=0,
+            reordered_occurrence_count=0,
+            issues=[issue],
+            checked_at=datetime.now(timezone.utc),
+            evidence_boundary=(
+                "The existing paid audio file remains physically verified, but its "
+                "provider timestamped-lyrics evidence was unavailable. No music was "
+                "submitted and no generation charge was requested by this check."
+            ),
+        )
+
+    @staticmethod
+    def _sunoapi_lyrics_report(
+        job: GenerationJob,
+        take: GenerationTake,
+        evidence: SunoApiTimestampedLyrics,
+        *,
+        provider_prompt: str | None,
+    ) -> SunoLyricsFidelityReport:
+        prompt = job.request_payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or job.lyrics_sha256 is None:
+            raise GenerationJobConflictError(
+                "Suno lyric verification requires the frozen submitted lyrics"
+            )
+        if evidence.task_id != job.provider_song_id:
+            raise GenerationJobConflictError(
+                "Suno timestamped lyrics belong to another provider task"
+            )
+        if evidence.audio_id != take.provider_job_id:
+            raise GenerationJobConflictError(
+                "Suno timestamped lyrics belong to another audio output"
+            )
+
+        comparison = compare_suno_lyrics(
+            prompt,
+            tuple(segment.text for segment in evidence.segments),
+        )
+        provider_prompt_sha256 = (
+            hashlib.sha256(provider_prompt.encode("utf-8")).hexdigest()
+            if isinstance(provider_prompt, str)
+            else None
+        )
+        provider_prompt_matches = (
+            provider_prompt_sha256 == job.lyrics_sha256
+            if provider_prompt_sha256 is not None
+            else None
+        )
+        complete_alignment = all(
+            segment.alignment_succeeded for segment in evidence.segments
+        )
+        if provider_prompt_matches is False or (
+            comparison.status == "DEVIATED" and complete_alignment
+        ):
+            status = "DEVIATED"
+        elif (
+            comparison.status == "MATCHED"
+            and provider_prompt_matches is True
+            and complete_alignment
+        ):
+            status = "MATCHED"
+        else:
+            status = "UNAVAILABLE"
+
+        issues = list(comparison.issues)
+        if provider_prompt_matches is False:
+            issues.insert(0, "provider_prompt_mismatch")
+        elif provider_prompt_matches is None:
+            issues.insert(0, "provider_prompt_unavailable")
+        if not complete_alignment:
+            issues.append("provider_alignment_partial")
+        if status == "UNAVAILABLE" and not issues:
+            issues.append("lyrics_evidence_unavailable")
+
+        return SunoLyricsFidelityReport(
+            status=status,
+            provider_task_id=evidence.task_id,
+            provider_audio_id=evidence.audio_id,
+            requested_lyrics_sha256=job.lyrics_sha256,
+            provider_prompt_sha256=provider_prompt_sha256,
+            provider_prompt_matches_request=provider_prompt_matches,
+            requested_line_count=comparison.requested_lines,
+            actual_segment_count=len(evidence.segments),
+            ordered_match_count=comparison.ordered_match_count,
+            ordered_coverage_ratio=comparison.coverage,
+            missing_occurrence_count=comparison.missing_count,
+            extra_occurrence_count=comparison.extra_count,
+            reordered_occurrence_count=comparison.reordered_count,
+            actual_segments=[
+                SunoTimestampedLyricSegment(
+                    text=segment.text,
+                    start_seconds=segment.start_seconds,
+                    end_seconds=segment.end_seconds,
+                    alignment_succeeded=segment.alignment_succeeded,
+                )
+                for segment in evidence.segments
+            ],
+            provider_alignment_value=evidence.provider_alignment_value,
+            provider_response_sha256=evidence.response_sha256,
+            issues=list(dict.fromkeys(issues))[:16],
+            checked_at=evidence.received_at,
+            evidence_boundary=(
+                "This compares frozen submitted lyrics with provider-returned "
+                "timestamped sung-text order and occurrence counts. It does not "
+                "prove pronunciation, pitch, emotion, voice identity, musical "
+                "quality, or creator acceptance."
+            ),
+        )
+
+    def _persist_sunoapi_lyrics_report(
+        self,
+        job: GenerationJob,
+        take_id: str,
+        report: SunoLyricsFidelityReport,
+    ) -> GenerationTake:
+        def persist(project: CreativeProject) -> GenerationTake:
+            latest_job = self._find_generation_job(project, job.id)
+            if (
+                latest_job.status != "VERIFIED"
+                or latest_job.provider_song_id != job.provider_song_id
+                or latest_job.lyrics_sha256 != job.lyrics_sha256
+                or take_id not in latest_job.take_ids
+            ):
+                raise GenerationJobConflictError(
+                    "Suno lyric verification inputs changed before evidence was saved"
+                )
+            for index, take in enumerate(project.takes):
+                if take.id != take_id:
+                    continue
+                if (
+                    take.generation_job_id != latest_job.id
+                    or take.provider_job_id != report.provider_audio_id
+                ):
+                    raise GenerationJobConflictError(
+                        "Suno lyric evidence no longer matches the selected Take"
+                    )
+                replacement = take.model_copy(update={"lyrics_fidelity": report})
+                project.takes[index] = replacement
+                project.updated_at = datetime.now(timezone.utc)
+                return replacement
+            raise TakeNotFoundError(take_id)
+
+        return self.repository.mutate(job.project_id, persist)
+
+    async def verify_sunoapi_job_lyrics(
+        self,
+        job_id: str,
+        *,
+        provider_prompts: dict[str, str | None] | None = None,
+    ) -> list[GenerationTake]:
+        """Verify both existing Suno outputs without submitting or regenerating music."""
+
+        job = self.get_generation_job(job_id)
+        if job.adapter != "sunoapi_org" or job.status != "VERIFIED":
+            raise GenerationJobConflictError(
+                "lyric verification requires a physically verified SunoAPI.org job"
+            )
+        if job.vocal_status != "required":
+            raise GenerationJobConflictError(
+                "instrumental SunoAPI.org jobs do not have sung lyrics to verify"
+            )
+        if (
+            not job.provider_song_id
+            or not job.lyrics_sha256
+            or len(job.take_ids) != 2
+        ):
+            raise GenerationJobConflictError(
+                "the SunoAPI.org job is missing its task, lyrics, or two-output binding"
+            )
+
+        adapter_get_lyrics = getattr(self.sunoapi_adapter, "get_timestamped_lyrics", None)
+        if not callable(adapter_get_lyrics):
+            raise GenerationJobConflictError(
+                "this SunoAPI.org adapter cannot retrieve timestamped lyric evidence"
+            )
+
+        prompts = dict(provider_prompts or {})
+        if provider_prompts is None:
+            adapter_get_tracks = getattr(self.sunoapi_adapter, "get_recorded_tracks", None)
+            if callable(adapter_get_tracks):
+                try:
+                    recorded = await adapter_get_tracks(job.provider_song_id)
+                    prompts.update(
+                        {track.song_id: track.provider_prompt for track in recorded}
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Suno recorded-prompt evidence unavailable "
+                        "project_id=%s job_id=%s error_type=%s",
+                        job.project_id,
+                        job.id,
+                        exc.__class__.__name__,
+                    )
+
+        project = self.repository.get(job.project_id)
+        takes_by_id = {take.id: take for take in project.takes}
+        updated: list[GenerationTake] = []
+        for take_id in job.take_ids:
+            take = takes_by_id.get(take_id)
+            if (
+                take is None
+                or take.generation_job_id != job.id
+                or not take.provider_job_id
+            ):
+                raise GenerationJobConflictError(
+                    "a SunoAPI.org paid output is missing its bound local Take"
+                )
+            provider_prompt = prompts.get(take.provider_job_id)
+            try:
+                evidence = await adapter_get_lyrics(
+                    job.provider_song_id,
+                    take.provider_job_id,
+                )
+                report = self._sunoapi_lyrics_report(
+                    job,
+                    take,
+                    evidence,
+                    provider_prompt=provider_prompt,
+                )
+            except (SunoApiLyricsEvidenceError, LyricsFidelityInputError) as exc:
+                report = self._sunoapi_unavailable_lyrics_report(
+                    job,
+                    take,
+                    provider_prompt=provider_prompt,
+                    issue=getattr(exc, "code", "lyrics_evidence_unavailable").lower(),
+                )
+            updated.append(
+                self._persist_sunoapi_lyrics_report(job, take.id, report)
+            )
+        return updated
+
+    async def _best_effort_verify_sunoapi_lyrics(
+        self,
+        job: GenerationJob,
+        *,
+        provider_prompts: dict[str, str | None] | None = None,
+    ) -> GenerationJob:
+        if job.adapter != "sunoapi_org" or job.status != "VERIFIED":
+            return job
+        if job.vocal_status != "required":
+            return job
+        if not callable(getattr(self.sunoapi_adapter, "get_timestamped_lyrics", None)):
+            return job
+        try:
+            await self.verify_sunoapi_job_lyrics(
+                job.id,
+                provider_prompts=provider_prompts,
+            )
+        except Exception as exc:
+            logger.warning(
+                "best-effort Suno lyrics verification failed "
+                "project_id=%s job_id=%s error_type=%s",
+                job.project_id,
+                job.id,
+                exc.__class__.__name__,
+            )
+        try:
+            return self.get_generation_job(job.id)
+        except Exception:
+            return job
+
     async def recover_sunoapi_generation_job(self, job_id: str) -> GenerationJob:
         """GET-only recovery for one persisted SunoAPI.org task; never resubmit."""
 
@@ -7700,7 +8878,13 @@ class MusicDirectorService:
                 message=str(exc),
                 provider_song_id=exc.trace_id or job.provider_song_id,
             )
-        return self._attach_sunoapi_generation_result(job, result)
+        completed = self._attach_sunoapi_generation_result(job, result)
+        return await self._best_effort_verify_sunoapi_lyrics(
+            completed,
+            provider_prompts={
+                track.song_id: track.provider_prompt for track in result.tracks
+            },
+        )
 
     def _finish_generation_job(
         self,

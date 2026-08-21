@@ -57,6 +57,7 @@ from .mureka_music_adapter import (
     MUREKA_COMPILER_VERSION,
     MUREKA_MAX_PROMPT_CHARACTERS,
     MUREKA_MAX_PROMPT_UTF8_BYTES,
+    MUREKA_LOSSLESS_SAFE_DURATION_MS,
     MUREKA_MODEL_ID,
     MUREKA_OUTPUT_FORMAT,
 )
@@ -65,6 +66,7 @@ from .stable_audio_adapter import (
     STABLE_AUDIO_CREDITS_PER_GENERATION,
     STABLE_AUDIO_MODEL_ID,
     STABLE_AUDIO_OUTPUT_FORMAT,
+    STABLE_AUDIO_WAV_SAFE_DURATION_MS,
 )
 from .sunoapi_adapter import (
     SUNOAPI_COMPILER_VERSION,
@@ -166,6 +168,8 @@ class InputBrief(_ProjectionModel):
     target_duration_ms: int = Field(ge=3_000, le=1_800_000)
     requested_vocals: str
     lyrics_language: str
+    vocal_preference: Literal["agent_decides", "male_lead", "female_lead", "duet"] = "agent_decides"
+    voice_profile_id: str | None = None
     lyrics_seed_sha256: str | None = Field(
         default=None,
         pattern=r"^[0-9a-f]{64}$",
@@ -411,6 +415,8 @@ def compile_input_brief(
         target_duration_ms=source.target_duration_seconds * 1_000,
         requested_vocals=source.vocals,
         lyrics_language=source.lyrics_language,
+        vocal_preference=source.vocal_preference,
+        voice_profile_id=source.voice_profile_id,
         lyrics_seed_sha256=(
             hashlib.sha256(source.lyrics_seed.encode("utf-8")).hexdigest()
             if source.lyrics_seed
@@ -532,9 +538,25 @@ def compile_music_generation_intent(
                     source_refs=(f"run.work_order.hard_constraints[{constraint.id}]",),
                     enforcement_surface=surface,
                     criticality="MUST",
-                    approximation_allowed=constraint.id == "duration-delivery",
+                    approximation_allowed=constraint.id in {"duration-delivery", "vocal-preference"},
                 )
             )
+        # ``soft_preferences`` is the persisted compatibility container for
+        # historical work orders, but a user-selected style tag is no longer an
+        # optional transport hint.  Its musical realization may be adapted to
+        # the provider, while the anchor itself must be represented and audited.
+        requirements.extend(
+            GenerationRequirement(
+                id=preference.id,
+                statement=preference.statement,
+                source_refs=(f"run.work_order.soft_preferences[{preference.id}]",),
+                enforcement_surface="provider_creative",
+                criticality="MUST",
+                approximation_allowed=True,
+            )
+            for preference in work_order.soft_preferences
+            if preference.id.startswith("style-tag-")
+        )
     else:
         requirements.extend(
             (
@@ -562,7 +584,39 @@ def compile_music_generation_intent(
                 ),
             )
         )
-
+    existing_requirement_ids = {requirement.id for requirement in requirements}
+    if (
+        package.vocal_status == "required"
+        and input_brief.lyrics_language in {"中文", "英文", "中英文"}
+        and "lyrics-language" not in existing_requirement_ids
+    ):
+        requirements.append(
+            GenerationRequirement(
+                id="lyrics-language",
+                statement=f"Reviewed sung lyrics must be {input_brief.lyrics_language}.",
+                source_refs=("input_brief.lyrics_language",),
+                enforcement_surface="provider_creative",
+                criticality="MUST",
+            )
+        )
+    if (
+        input_brief.vocal_preference != "agent_decides"
+        and "vocal-preference" not in existing_requirement_ids
+    ):
+        requirements.append(
+            GenerationRequirement(
+                id="vocal-preference",
+                statement={
+                    "male_lead": "Use an original male lead vocal; do not imitate a real singer.",
+                    "female_lead": "Use an original female lead vocal; do not imitate a real singer.",
+                    "duet": "Use original alternating male and female lead vocals; do not sing role labels.",
+                }[input_brief.vocal_preference],
+                source_refs=("input_brief.vocal_preference",),
+                enforcement_surface="provider_creative",
+                criticality="MUST",
+                approximation_allowed=True,
+            )
+        )
     brief = outputs.creative_brief
     if brief is not None:
         requirements.extend(
@@ -605,7 +659,18 @@ def compile_music_generation_intent(
             processing=tuple(vocal_design.processing),
             pronunciation_notes=tuple(vocal_design.pronunciation_notes),
             avoid=tuple(vocal_design.avoid),
-            source_direction=input_brief.source_vocal_direction or "",
+            source_direction="; ".join(
+                item
+                for item in (
+                    {
+                        "male_lead": "male lead vocal",
+                        "female_lead": "female lead vocal",
+                        "duet": "alternating male and female lead vocals",
+                    }.get(input_brief.vocal_preference, ""),
+                    input_brief.source_vocal_direction or "",
+                )
+                if item
+            ),
         )
     else:
         vocal = VocalGenerationIntent(
@@ -654,6 +719,7 @@ def compile_music_generation_intent(
         ),
         creative_summary_zh=package.prompt_zh,
         creative_summary_en=package.prompt_en,
+        voice_profile_id=input_brief.voice_profile_id,
         requirements=tuple(requirements),
         vocal=vocal,
         lyrics=lyrics_contract,
@@ -689,7 +755,11 @@ def compile_music_generation_intent(
                 *(
                     preference.statement
                     for preference in (work_order.soft_preferences if work_order else ())
-                    if preference.challengeable
+                    if (
+                        preference.challengeable
+                        and preference.source != "system_policy"
+                        and not preference.id.startswith("style-tag-")
+                    )
                 ),
             ]
         ),
@@ -937,6 +1007,13 @@ def compile_generation_projection(
             "prompt": prompt,
             "n": 2,
         }
+        if intent.voice_profile_id:
+            if intent.vocal_decision != "required":
+                _raise_projection_error(
+                    "Saved singing voices can only be used for vocal songs",
+                    code="VOICE_PROFILE_REQUIRES_VOCALS",
+                )
+            payload["vocal_id"] = intent.voice_profile_id
         route = "mureka_music.instrumental"
         lyrics_sha256 = None
         if intent.vocal_decision == "required":
@@ -952,12 +1029,17 @@ def compile_generation_projection(
             mureka_compilation=prompt_compilation,
         )
         now_value = now or datetime.now(timezone.utc)
+        mureka_output_format = (
+            MUREKA_OUTPUT_FORMAT
+            if duration_ms <= MUREKA_LOSSLESS_SAFE_DURATION_MS
+            else "mp3"
+        )
         projection = _provider_projection(
             route=route,
             adapter="mureka_music",
             provider="mureka",
             model_id=selected_model,
-            output_format=MUREKA_OUTPUT_FORMAT,
+            output_format=mureka_output_format,
             compiler_version=compiler_version,
             duration_mode=duration_mode,
             duration_ms=duration_ms,
@@ -989,10 +1071,12 @@ def compile_generation_projection(
                 payload,
                 compiler_version=compiler_version,
                 prompt_path="prompt",
+                prompt_source_paths=prompt_compilation.source_paths,
                 prompt_note=(
                     "Mureka-local deterministic semantic projection. The provider-neutral "
-                    "intent remains intact; prompt is bounded to 1024 Python characters and "
-                    "1024 UTF-8 bytes, while reviewed lyrics remain a separate field."
+                    "intent remains intact; prompt keeps complete semantic units within 1024 "
+                    "Python characters and 1024 UTF-8 bytes, while reviewed lyrics remain a "
+                    "separate field."
                 ),
             ),
             intent_coverage=coverage,
@@ -1081,16 +1165,21 @@ def compile_generation_projection(
                 code="STABLE_AUDIO_MODEL_UNSUPPORTED",
             )
         compiler_version = STABLE_AUDIO_COMPILER_VERSION
+        stable_compilation = _compile_stable_audio_prompt(intent)
+        stable_output_format = (
+            STABLE_AUDIO_OUTPUT_FORMAT
+            if duration_ms <= STABLE_AUDIO_WAV_SAFE_DURATION_MS
+            else "mp3"
+        )
         payload = {
-            "prompt": _compile_additional_provider_prompt(intent, max_characters=8000),
+            "prompt": stable_compilation.prompt,
             "duration": max(1, min(380, round(duration_ms / 1000))),
             "model": selected_model,
-            "output_format": STABLE_AUDIO_OUTPUT_FORMAT,
+            "output_format": stable_output_format,
         }
-        coverage = _additional_provider_coverage(
+        coverage = _stable_audio_coverage(
             intent,
-            prompt_path="prompt",
-            duration_status="DIRECT",
+            compilation=stable_compilation,
         )
         now_value = now or datetime.now(timezone.utc)
         projection = _provider_projection(
@@ -1098,7 +1187,7 @@ def compile_generation_projection(
             adapter="stable_audio",
             provider="stability",
             model_id=selected_model,
-            output_format=STABLE_AUDIO_OUTPUT_FORMAT,
+            output_format=stable_output_format,
             compiler_version=compiler_version,
             duration_mode=duration_mode,
             duration_ms=payload["duration"] * 1000,
@@ -1122,10 +1211,10 @@ def compile_generation_projection(
                     "charge for failed generations; the provider account balance is authoritative."
                 ),
             ),
-            field_lineage=_additional_provider_lineage(
+            field_lineage=_stable_audio_lineage(
                 payload,
                 compiler_version=compiler_version,
-                prompt_path="prompt",
+                compilation=stable_compilation,
             ),
             intent_coverage=coverage,
             projection_loss=projection_loss_report(intent, coverage),
@@ -1493,6 +1582,7 @@ class _MurekaCoverageDecision:
 class _MurekaPromptCompilation:
     prompt: str
     coverage: dict[str, _MurekaCoverageDecision]
+    source_paths: tuple[str, ...]
 
 
 def _compile_mureka_provider_prompt(
@@ -1508,29 +1598,55 @@ def _compile_mureka_provider_prompt(
     """
 
     coverage: dict[str, _MurekaCoverageDecision] = {}
+    source_paths: list[str] = [
+        "intent.vocal.decision",
+        "intent.target_duration_ms",
+        "intent.identity.genre",
+        "intent.identity.bpm",
+        "intent.identity.key_mode",
+        "intent.identity.meter",
+        "intent.identity.instrumentation",
+        "intent.sections[*].energy",
+        "intent.sections[*].sound_actions",
+    ]
     identity = intent.identity
 
-    genre, genre_compressed = _bounded_mureka_text(
+    genre, genre_compressed = _mureka_genre_summary(
         identity.genre,
         max_characters=48,
         max_utf8_bytes=48,
     )
     instruments_source = ",".join(identity.instrumentation)
-    instruments, instruments_compressed = _bounded_mureka_text(
-        instruments_source,
+    instruments, instruments_compressed = _mureka_instrumentation_summary(
+        identity.instrumentation,
         max_characters=96,
         max_utf8_bytes=96,
     )
-    key_mode, _ = _bounded_mureka_text(
+    key_values = re.findall(
+        r"\b[A-G](?:#|b)?\s+(?:major|minor)\b",
         identity.key_mode,
-        max_characters=24,
-        max_utf8_bytes=24,
+        flags=re.IGNORECASE,
     )
-    meter, _ = _bounded_mureka_text(
-        identity.meter,
-        max_characters=12,
-        max_utf8_bytes=12,
-    )
+    key_mode = "+".join(dict.fromkeys(key_values))[:24]
+    if not key_mode:
+        key_mode, _ = _bounded_mureka_text(
+            identity.key_mode,
+            max_characters=24,
+            max_utf8_bytes=24,
+        )
+    meter_values = re.findall(r"\b\d{1,2}/\d{1,2}\b", identity.meter)
+    meter = "+".join(dict.fromkeys(meter_values))[:12]
+    if not meter:
+        meter, _ = _bounded_mureka_text(
+            identity.meter,
+            max_characters=12,
+            max_utf8_bytes=12,
+        )
+    if not all((genre, instruments, key_mode, meter)):
+        _raise_projection_error(
+            "Mureka cannot preserve the required music identity as complete semantic units",
+            code="MUREKA_REQUIRED_IDENTITY_UNREPRESENTABLE",
+        )
     style_line = (
         f"Style:{genre};{identity.bpm}bpm;{key_mode};{meter};inst:{instruments}"
     )
@@ -1538,7 +1654,7 @@ def _compile_mureka_provider_prompt(
         status="APPROXIMATE" if genre_compressed else "COMPILED",
         budget_outcome="compressed" if genre_compressed else "kept",
         reason=(
-            "Genre was shortened inside the Mureka-only prompt budget."
+            "Genre keeps only complete semantic units inside the Mureka-only prompt budget."
             if genre_compressed
             else "Genre is present in the bounded Mureka style line."
         ),
@@ -1547,7 +1663,7 @@ def _compile_mureka_provider_prompt(
         status="APPROXIMATE" if instruments_compressed else "COMPILED",
         budget_outcome="compressed" if instruments_compressed else "kept",
         reason=(
-            "Instrumentation was shortened inside the Mureka-only prompt budget."
+            "Instrumentation keeps only complete list items inside the Mureka-only prompt budget."
             if instruments_compressed
             else "Instrumentation is present in the bounded Mureka style line."
         ),
@@ -1576,10 +1692,63 @@ def _compile_mureka_provider_prompt(
         for requirement in intent.requirements
         if requirement.enforcement_surface == "provider_creative"
     ]
+    standard_requirement_ids = {
+        "intent-fact",
+        "duration-delivery",
+        "creation-mode",
+        "vocal-decision",
+        "lyrics-language",
+        "vocal-preference",
+    }
     mandatory_requirement_lines: list[str] = []
     optional_requirements: list[GenerationRequirement] = []
     for requirement in provider_requirements:
         path = f"requirements[{requirement.id}]"
+        if requirement.id in standard_requirement_ids:
+            source_paths.append(path)
+            if requirement.id == "intent-fact":
+                # The creative goal below is the provider representation of
+                # this contract.  Repeating its administrative Work Order
+                # sentence would spend prompt bytes without adding music.
+                coverage[path] = _MurekaCoverageDecision(
+                    status="COMPILED",
+                    budget_outcome="compressed",
+                    reason=(
+                        "The reviewed creative goal is represented once as a complete "
+                        "Goal atom; the duplicate Work Order wording is not sent."
+                    ),
+                )
+            elif requirement.id == "duration-delivery":
+                coverage[path] = _MurekaCoverageDecision(
+                    status="APPROXIMATE",
+                    budget_outcome="kept",
+                    reason="The target duration is represented once in the Mode line.",
+                )
+            elif requirement.id in {"creation-mode", "vocal-decision"}:
+                coverage[path] = _MurekaCoverageDecision(
+                    status="COMPILED",
+                    budget_outcome="kept",
+                    reason="The decided creation and vocal mode are represented once in the Mode line.",
+                )
+            elif requirement.id == "lyrics-language":
+                coverage[path] = _MurekaCoverageDecision(
+                    status="COMPILED",
+                    budget_outcome="kept",
+                    reason=(
+                        "The reviewed lyric language is represented in the Mode line and "
+                        "the complete reviewed lyrics remain in the dedicated lyrics field."
+                    ),
+                )
+            else:
+                coverage[path] = _MurekaCoverageDecision(
+                    status="APPROXIMATE",
+                    budget_outcome="compressed",
+                    reason=(
+                        "The selected lead-vocal preference is represented once by the "
+                        "bounded Vocal atom; Mureka does not expose a fixed singer field."
+                    ),
+                )
+            continue
         if requirement.criticality != "MUST":
             optional_requirements.append(requirement)
             continue
@@ -1590,7 +1759,13 @@ def _compile_mureka_provider_prompt(
                 max_characters=72,
                 max_utf8_bytes=72,
             )
+            if not rendered:
+                _raise_projection_error(
+                    "Mureka cannot preserve an approximable required instruction as a complete semantic unit",
+                    code="MUREKA_REQUIRED_SEMANTIC_UNIT_UNREPRESENTABLE",
+                )
             mandatory_requirement_lines.append(f"Must~:{rendered}")
+            source_paths.append(path)
             coverage[path] = _MurekaCoverageDecision(
                 status="APPROXIMATE",
                 budget_outcome="compressed" if compressed else "kept",
@@ -1603,13 +1778,83 @@ def _compile_mureka_provider_prompt(
             # route pass.  If this exact text cannot fit, Mureka is incompatible
             # with this intent and projection fails before authorization.
             mandatory_requirement_lines.append(f"Must:{statement}")
+            source_paths.append(path)
             coverage[path] = _MurekaCoverageDecision(
                 status="COMPILED",
                 budget_outcome="kept",
                 reason="Non-approximable provider requirement is present without clipping.",
             )
 
-    fixed_without_form = [mode_line, style_line, *mandatory_requirement_lines]
+    goal_source = (
+        intent.creative_summary_en
+        or intent.creative_summary_zh
+        or intent.creative_goal
+    )
+    goal, goal_compressed = _bounded_mureka_text(
+        goal_source,
+        max_characters=180,
+        max_utf8_bytes=180,
+    )
+    goal_source_path = (
+        "intent.creative_summary_en"
+        if intent.creative_summary_en
+        else "intent.creative_summary_zh"
+        if intent.creative_summary_zh
+        else "intent.creative_goal"
+    )
+    if not goal:
+        intent_requirement = next(
+            (
+                requirement
+                for requirement in provider_requirements
+                if requirement.id == "intent-fact"
+            ),
+            None,
+        )
+        if intent_requirement is not None:
+            goal, goal_compressed = _bounded_mureka_text(
+                intent_requirement.statement,
+                max_characters=180,
+                max_utf8_bytes=180,
+            )
+            goal_source_path = "requirements[intent-fact]"
+        if not goal:
+            _raise_projection_error(
+                "Mureka cannot preserve the reviewed creative goal as a complete semantic unit",
+                code="MUREKA_REQUIRED_SEMANTIC_UNIT_UNREPRESENTABLE",
+            )
+    goal_line = f"Goal:{goal}"
+    source_paths.append(goal_source_path)
+
+    vocal_line = ""
+    if intent.vocal_decision == "required":
+        vocal_source = intent.vocal.voice_role or intent.vocal.source_direction
+        vocal, vocal_compressed = _bounded_mureka_text(
+            vocal_source,
+            max_characters=72,
+            max_utf8_bytes=72,
+        )
+        if vocal:
+            vocal_line = f"Vocal:{vocal}"
+            source_paths.append("intent.vocal")
+            vocal_requirement_path = "requirements[vocal-preference]"
+            if vocal_requirement_path in coverage:
+                coverage[vocal_requirement_path] = _MurekaCoverageDecision(
+                    status="APPROXIMATE",
+                    budget_outcome=("compressed" if vocal_compressed else "kept"),
+                    reason=(
+                        "The selected lead-vocal preference is represented once by the "
+                        "bounded Vocal atom; Mureka does not expose a fixed singer field."
+                    ),
+                )
+
+    fixed_without_form = [
+        goal_line,
+        mode_line,
+        style_line,
+        *([vocal_line] if vocal_line else []),
+        *mandatory_requirement_lines,
+    ]
     fixed_characters, fixed_bytes = _mureka_prompt_usage(fixed_without_form)
     form_character_budget = MUREKA_MAX_PROMPT_CHARACTERS - fixed_characters - 1
     form_byte_budget = MUREKA_MAX_PROMPT_UTF8_BYTES - fixed_bytes - 1
@@ -1626,7 +1871,14 @@ def _compile_mureka_provider_prompt(
     )
     coverage.update(section_decisions)
 
-    mandatory_lines = [mode_line, style_line, form_line, *mandatory_requirement_lines]
+    mandatory_lines = [
+        goal_line,
+        mode_line,
+        style_line,
+        form_line,
+        *([vocal_line] if vocal_line else []),
+        *mandatory_requirement_lines,
+    ]
     if not _mureka_prompt_fits("\n".join(mandatory_lines)):
         _raise_projection_error(
             "Mureka cannot preserve the mandatory intent inside its prompt boundary",
@@ -1672,27 +1924,7 @@ def _compile_mureka_provider_prompt(
         optional_lines.append(label + rendered)
         return True, compressed
 
-    summary = intent.creative_summary_en or intent.creative_summary_zh or intent.creative_goal
-    add_optional_line("Goal:", summary, preferred_bytes=160, minimum_content_bytes=24)
-
-    if intent.vocal_decision == "required":
-        add_optional_line(
-            "Vocal:",
-            "; ".join(
-                value
-                for value in (
-                    intent.vocal.voice_role,
-                    intent.vocal.character,
-                    intent.vocal.delivery,
-                    intent.vocal.harmony_strategy,
-                )
-                if value
-            ),
-            preferred_bytes=120,
-            minimum_content_bytes=16,
-        )
-
-    add_optional_line(
+    sound_added, _ = add_optional_line(
         "Sound:",
         "; ".join(
             value
@@ -1706,12 +1938,18 @@ def _compile_mureka_provider_prompt(
         preferred_bytes=96,
         minimum_content_bytes=16,
     )
-    add_optional_line(
+    if sound_added:
+        source_paths.append("intent.sound")
+    avoid_added, _ = add_optional_line(
         "Avoid:",
         "; ".join((*intent.prohibited, *intent.vocal.avoid, *intent.sound.avoid)),
         preferred_bytes=72,
         minimum_content_bytes=12,
     )
+    if avoid_added:
+        source_paths.extend(
+            ("intent.prohibited", "intent.vocal.avoid", "intent.sound.avoid")
+        )
 
     for requirement in optional_requirements:
         path = f"requirements[{requirement.id}]"
@@ -1722,6 +1960,7 @@ def _compile_mureka_provider_prompt(
             minimum_content_bytes=12,
         )
         if added:
+            source_paths.append(path)
             coverage[path] = _MurekaCoverageDecision(
                 status=(
                     "APPROXIMATE"
@@ -1743,14 +1982,14 @@ def _compile_mureka_provider_prompt(
                 ),
             )
 
-    # Goal is placed first for the provider even though mandatory facts were
-    # packed first to reserve their space.
-    goal_lines = [line for line in optional_lines if line.startswith("Goal:")]
-    remaining_optional = [line for line in optional_lines if not line.startswith("Goal:")]
-    prompt = "\n".join([*goal_lines, *mandatory_lines, *remaining_optional]).strip()
+    prompt = "\n".join([*mandatory_lines, *optional_lines]).strip()
     if not prompt or not _mureka_prompt_fits(prompt):
         raise AssertionError("Mureka semantic prompt compiler exceeded its hard boundary")
-    return _MurekaPromptCompilation(prompt=prompt, coverage=coverage)
+    return _MurekaPromptCompilation(
+        prompt=prompt,
+        coverage=coverage,
+        source_paths=tuple(dict.fromkeys(source_paths)),
+    )
 
 
 def _compile_mureka_form_line(
@@ -1784,12 +2023,8 @@ def _compile_mureka_form_line(
             4,
             (available_characters - used_entry_characters) // remaining_sections,
         )
-        name, _ = _bounded_mureka_text(
-            section.name,
-            max_characters=max(1, min(10, character_share // 3)),
-            max_utf8_bytes=max(1, min(18, byte_share // 3)),
-        )
-        prefix = f"{index + 1}{name}e{round(section.energy * 10):g}:"
+        role = _mureka_section_role_code(section.role)
+        prefix = f"{index + 1}{role}e{round(section.energy * 10):g}:"
         action_budget_characters = character_share - len(prefix)
         action_budget_bytes = byte_share - len(prefix.encode("utf-8"))
         if action_budget_characters < 1 or action_budget_bytes < 1:
@@ -1797,13 +2032,8 @@ def _compile_mureka_form_line(
                 "Mureka cannot represent every section inside its prompt boundary",
                 code="MUREKA_PROMPT_BUDGET_EXCEEDED",
             )
-        action_phrases = [
-            re.split(r"[，,；;。]", _compact_mureka_text(action), maxsplit=1)[0]
-            for action in section.sound_actions
-            if _compact_mureka_text(action)
-        ]
-        actions, actions_compressed = _bounded_mureka_text(
-            "/".join(action_phrases),
+        actions = _mureka_controlled_action_summary(
+            section.sound_actions,
             max_characters=action_budget_characters,
             max_utf8_bytes=action_budget_bytes,
         )
@@ -1824,10 +2054,8 @@ def _compile_mureka_form_line(
             status="APPROXIMATE",
             budget_outcome="compressed",
             reason=(
-                "Section actions are an explicitly compressed per-section sketch, "
-                "not a full mapping."
-                if actions_compressed or len(action_phrases) > 1
-                else "Section action is represented as a compact per-section sketch."
+                "Section actions are represented by a deterministic controlled musical "
+                "summary. No source fragment or tail splice is emitted."
             ),
         )
 
@@ -1835,6 +2063,138 @@ def _compile_mureka_form_line(
     if len(line) > max_characters or len(line.encode("utf-8")) > max_utf8_bytes:
         raise AssertionError("Mureka form compiler exceeded its assigned budget")
     return line, decisions
+
+
+def _mureka_section_role_code(role: str) -> str:
+    return {
+        "intro": "i",
+        "verse": "v",
+        "pre_chorus": "p",
+        "chorus": "c",
+        "bridge": "b",
+        "interlude": "n",
+        "solo": "s",
+        "outro": "o",
+        "instrumental": "x",
+    }.get(role, "x")
+
+
+_MUREKA_ACTION_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pno", ("piano", "keys", "keyboard", "钢琴", "键盘")),
+    ("gtr", ("guitar", "吉他")),
+    ("bass", ("bass", "低音", "贝斯")),
+    ("str", ("strings", "string", "violin", "viola", "cello", "弦乐", "小提琴", "大提琴")),
+    ("drm", ("drum", "kick", "snare", "percussion", "鼓", "打击乐")),
+    ("syn", ("synth", "pad", "analog", "合成器", "铺底")),
+    ("vox", ("vocal", "voice", "choir", "harmony", "人声", "主唱", "和声", "合唱")),
+    ("add", ("enter", "add", "introduce", "加入", "进入", "引入")),
+    ("rise", ("rise", "lift", "build", "swell", "crescendo", "上升", "抬升", "渐强", "推进")),
+    ("drop", ("drop", "strip", "remove", "退出", "抽离", "减少")),
+    ("fade", ("fade", "decay", "release", "淡出", "衰减", "释放")),
+    ("sparse", ("sparse", "solo", "alone", "稀疏", "独奏", "留白")),
+    ("dense", ("dense", "full", "layer", "thicken", "密集", "饱满", "叠加")),
+    ("pulse", ("pulse", "groove", "rhythm", "pattern", "脉冲", "律动", "节奏")),
+    ("mod", ("key change", "modulat", "转调", "变调")),
+    ("wide", ("wide", "stereo", "widen", "加宽", "立体声")),
+    ("space", ("reverb", "delay", "room", "ambient", "混响", "延迟", "空间")),
+)
+
+_MUREKA_GENRE_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("acoustic", ("acoustic", "原声")),
+    ("songwriter", ("singer-songwriter", "songwriter", "唱作")),
+    ("pop", ("pop", "流行")),
+    ("rock", ("rock", "摇滚")),
+    ("folk", ("folk", "民谣")),
+    ("rnb", ("r&b", "rhythm and blues", "节奏布鲁斯")),
+    ("jazz", ("jazz", "爵士")),
+    ("electronic", ("electronic", "electronica", "电子")),
+    ("ambient", ("ambient", "氛围")),
+    ("cinematic", ("cinematic", "电影感", "影视")),
+    ("experimental", ("experimental", "实验")),
+    ("intimate", ("intimate", "亲密", "贴耳")),
+    ("restrained", ("restrained", "克制")),
+)
+
+
+def _mureka_controlled_tokens(
+    value: str,
+    taxonomy: tuple[tuple[str, tuple[str, ...]], ...],
+    *,
+    max_characters: int,
+    max_utf8_bytes: int,
+) -> str:
+    source = value.casefold()
+    selected: list[str] = []
+    for token, markers in taxonomy:
+        if not any(marker in source for marker in markers):
+            continue
+        candidate = "+".join((*selected, token))
+        if len(candidate) <= max_characters and len(candidate.encode("utf-8")) <= max_utf8_bytes:
+            selected.append(token)
+    return "+".join(selected)
+
+
+def _mureka_genre_summary(
+    value: str,
+    *,
+    max_characters: int,
+    max_utf8_bytes: int,
+) -> tuple[str, bool]:
+    normalized = _compact_mureka_text(value)
+    if len(normalized) <= max_characters and len(normalized.encode("utf-8")) <= max_utf8_bytes:
+        return normalized, False
+    controlled = _mureka_controlled_tokens(
+        value,
+        _MUREKA_GENRE_TAXONOMY,
+        max_characters=max_characters,
+        max_utf8_bytes=max_utf8_bytes,
+    )
+    return (controlled or "original", True)
+
+
+def _mureka_instrumentation_summary(
+    values: Sequence[str],
+    *,
+    max_characters: int,
+    max_utf8_bytes: int,
+) -> tuple[str, bool]:
+    normalized = ",".join(_compact_mureka_text(value) for value in values if value)
+    if len(normalized) <= max_characters and len(normalized.encode("utf-8")) <= max_utf8_bytes:
+        return normalized, False
+    controlled = _mureka_controlled_tokens(
+        normalized,
+        _MUREKA_ACTION_TAXONOMY,
+        max_characters=max_characters,
+        max_utf8_bytes=max_utf8_bytes,
+    )
+    instrument_tokens = [
+        token
+        for token in controlled.split("+")
+        if token in {"pno", "gtr", "bass", "str", "drm", "syn", "vox"}
+    ]
+    return ("+".join(instrument_tokens) or "ensemble", True)
+
+
+def _mureka_controlled_action_summary(
+    actions: Sequence[str],
+    *,
+    max_characters: int,
+    max_utf8_bytes: int,
+) -> str:
+    source = " ".join(_compact_mureka_text(action).casefold() for action in actions)
+    tokens = [
+        token
+        for token, markers in _MUREKA_ACTION_TAXONOMY
+        if any(marker in source for marker in markers)
+    ]
+    if not tokens:
+        tokens = ["evolve"]
+    selected: list[str] = []
+    for token in tokens:
+        candidate = "+".join((*selected, token))
+        if len(candidate) <= max_characters and len(candidate.encode("utf-8")) <= max_utf8_bytes:
+            selected.append(token)
+    return "+".join(selected)
 
 
 def _compact_mureka_text(value: str) -> str:
@@ -1847,90 +2207,36 @@ def _bounded_mureka_text(
     max_characters: int,
     max_utf8_bytes: int,
 ) -> tuple[str, bool]:
+    """Keep complete clauses/list items inside one Mureka field budget.
+
+    A provider-local budget must never turn a creative instruction into a
+    head/tail splice such as ``restrained chorus~late release``.  When the
+    exact value does not fit, this selector keeps only complete semantic atoms
+    delimited by sentence or list punctuation.  An indivisible atom that does
+    not fit is dropped; mandatory callers then fail the route locally instead
+    of sending a misleading fragment to a paid provider.
+    """
+
     compact = _compact_mureka_text(value)
     if len(compact) <= max_characters and len(compact.encode("utf-8")) <= max_utf8_bytes:
         return compact, False
     if max_characters <= 0 or max_utf8_bytes <= 0:
         return "", bool(compact)
-    marker = "~"
-    if max_characters == 1 or max_utf8_bytes == 1:
-        marker = ""
-    character_budget = max_characters - len(marker)
-    byte_budget = max_utf8_bytes - len(marker.encode("utf-8"))
-    if character_budget <= 0 or byte_budget <= 0:
-        return marker[:max_characters], True
 
-    head_character_budget = max(1, (character_budget * 2) // 3)
-    head_byte_budget = max(1, (byte_budget * 2) // 3)
-    raw_head = _mureka_utf8_prefix(
-        compact,
-        max_characters=head_character_budget,
-        max_utf8_bytes=head_byte_budget,
-    )
-    head = raw_head.rstrip(" ,;:")
-    if " " in compact and " " in head:
-        word_head = head.rsplit(" ", 1)[0].rstrip(" ,;:")
-        if len(word_head) >= max(1, len(head) // 2):
-            head = word_head
-    tail_source = compact[len(raw_head) :]
-    raw_tail = _mureka_utf8_suffix(
-        tail_source,
-        max_characters=character_budget - len(head),
-        max_utf8_bytes=byte_budget - len(head.encode("utf-8")),
-    )
-    tail = raw_tail.lstrip(" ,;:")
-    tail_offset = len(tail_source) - len(raw_tail)
-    if (
-        " " in compact
-        and tail_offset > 0
-        and tail_source[tail_offset - 1] != " "
-        and " " in tail
-    ):
-        tail = tail.split(" ", 1)[1].lstrip(" ,;:")
-    rendered = (head + marker + tail).strip(" ,;:")
-    # A defensive prefix fallback handles unusual punctuation/whitespace cases
-    # where trimming altered the split point.
-    if len(rendered) > max_characters or len(rendered.encode("utf-8")) > max_utf8_bytes:
-        rendered = _mureka_utf8_prefix(
-            compact,
-            max_characters=max_characters,
-            max_utf8_bytes=max_utf8_bytes,
-        ).rstrip(" ,;:")
-    return rendered, True
-
-
-def _mureka_utf8_prefix(
-    value: str,
-    *,
-    max_characters: int,
-    max_utf8_bytes: int,
-) -> str:
-    characters: list[str] = []
-    byte_count = 0
-    for character in value:
-        encoded = character.encode("utf-8")
-        if len(characters) >= max_characters or byte_count + len(encoded) > max_utf8_bytes:
-            break
-        characters.append(character)
-        byte_count += len(encoded)
-    return "".join(characters)
-
-
-def _mureka_utf8_suffix(
-    value: str,
-    *,
-    max_characters: int,
-    max_utf8_bytes: int,
-) -> str:
-    characters: list[str] = []
-    byte_count = 0
-    for character in reversed(value):
-        encoded = character.encode("utf-8")
-        if len(characters) >= max_characters or byte_count + len(encoded) > max_utf8_bytes:
-            break
-        characters.append(character)
-        byte_count += len(encoded)
-    return "".join(reversed(characters))
+    atoms = [
+        atom
+        for raw_atom in re.split(r"(?:[。！？!?；;\n]+|[,，|]+)", compact)
+        if (atom := _compact_mureka_text(raw_atom))
+    ]
+    selected: list[str] = []
+    for atom in atoms:
+        candidate = ";".join((*selected, atom))
+        if (
+            len(candidate) <= max_characters
+            and len(candidate.encode("utf-8")) <= max_utf8_bytes
+        ):
+            selected.append(atom)
+    return ";".join(selected), True
 
 
 def _mureka_prompt_usage(lines: Sequence[str]) -> tuple[int, int]:
@@ -1942,6 +2248,725 @@ def _mureka_prompt_fits(prompt: str) -> bool:
     return (
         len(prompt) <= MUREKA_MAX_PROMPT_CHARACTERS
         and len(prompt.encode("utf-8")) <= MUREKA_MAX_PROMPT_UTF8_BYTES
+    )
+
+
+_STABLE_AUDIO_PROMPT_MAX_CHARACTERS = 1_600
+_STABLE_AUDIO_MAX_PRIMARY_INSTRUMENTS = 5
+_STABLE_AUDIO_MAX_AVOIDS = 3
+
+
+@dataclass(frozen=True)
+class _StableCoverageDecision:
+    status: Literal["DIRECT", "COMPILED", "APPROXIMATE", "UNSUPPORTED"]
+    budget_outcome: Literal[
+        "not_applicable",
+        "kept",
+        "compressed",
+        "dropped",
+    ]
+    reason: str
+
+
+@dataclass(frozen=True)
+class _StablePromptCompilation:
+    prompt: str
+    coverage: dict[str, _StableCoverageDecision]
+    source_paths: tuple[str, ...]
+    motif_value: str
+
+
+def _stable_normalize_text(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def _stable_semantic_units(value: object) -> tuple[str, ...]:
+    """Return punctuation-delimited units without inventing partial phrases."""
+
+    source = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not source:
+        return ()
+    units = re.findall(r"[^。！？!?；;\n]+(?:[。！？!?；;]+|$)", source)
+    return tuple(
+        normalized
+        for unit in units
+        if (normalized := _stable_normalize_text(unit))
+    )
+
+
+def _stable_semantic_excerpt(
+    value: object,
+    *,
+    max_characters: int,
+) -> tuple[str, bool]:
+    """Bound text only at a complete semantic-unit boundary.
+
+    An unsplittable unit that exceeds the local budget is omitted in full.  It
+    is never sliced, word-prefixed, or decorated with an ellipsis that could
+    misrepresent a broken clause as valid provider input.
+    """
+
+    normalized = _stable_normalize_text(value)
+    if not normalized:
+        return "", False
+    if len(normalized) <= max_characters:
+        return normalized, False
+
+    selected: list[str] = []
+    for unit in _stable_semantic_units(value):
+        candidate = " ".join((*selected, unit))
+        if len(candidate) > max_characters:
+            break
+        selected.append(unit)
+    if not selected:
+        return "", True
+    return " ".join(selected), True
+
+
+def _stable_pack_whole_items(
+    values: Iterable[object],
+    *,
+    max_items: int,
+    max_characters: int,
+) -> tuple[tuple[str, ...], bool]:
+    source = _stable_unique(values)
+    selected: list[str] = []
+    for item in source:
+        if len(selected) >= max_items:
+            break
+        candidate = "; ".join((*selected, item))
+        if len(candidate) <= max_characters:
+            selected.append(item)
+    return tuple(selected), tuple(selected) != source
+
+
+def _stable_prompt_line(label: str, value: str) -> str:
+    rendered = f"{label}: {value}".strip()
+    if rendered[-1] not in ".。！？!?；;":
+        rendered += "."
+    return rendered
+
+
+def _stable_motif(
+    intent: MusicGenerationIntent,
+) -> tuple[str, str, bool]:
+    candidates: list[tuple[str, str]] = []
+    candidates.extend(
+        (f"sound.foreground[{index}]", value)
+        for index, value in enumerate(intent.sound.foreground)
+    )
+    candidates.extend(
+        (f"identity.texture[{index}]", value)
+        for index, value in enumerate(intent.identity.texture)
+    )
+    candidates.extend(
+        (f"sections[{section.id}].sound_actions[{index}]", value)
+        for section in intent.sections
+        for index, value in enumerate(section.sound_actions)
+    )
+    motif_tokens = (
+        "motif",
+        "hook",
+        "theme",
+        "riff",
+        "melody",
+        "动机",
+        "主题",
+        "旋律",
+        "记忆点",
+    )
+    prioritized = [
+        candidate
+        for candidate in candidates
+        if any(token in candidate[1].casefold() for token in motif_tokens)
+    ]
+    for source_path, value in (*prioritized, *candidates):
+        rendered, compressed = _stable_semantic_excerpt(
+            value,
+            max_characters=180,
+        )
+        if rendered:
+            return source_path, rendered, compressed
+    return (
+        "identity.instrumentation",
+        "one concise recurring motif led by the primary instrument",
+        True,
+    )
+
+
+def _stable_action_mapping(
+    action: str,
+    *,
+    motif: str,
+) -> tuple[str, str] | None:
+    """Return auditable evidence that an action maps to one retained atom."""
+
+    normalized = _stable_normalize_text(action).casefold()
+    if normalized == _stable_normalize_text(motif).casefold():
+        return "Motif", "exact selected motif"
+    axes = (
+        (
+            "Motif",
+            (
+                "motif",
+                "hook",
+                "theme",
+                "riff",
+                "melody",
+                "动机",
+                "主题",
+                "旋律",
+                "主材料",
+                "记忆点",
+            ),
+        ),
+        (
+            "Dynamic arc",
+            (
+                "dynamic",
+                "energy",
+                "density",
+                "rhythm",
+                "loudness",
+                "动态",
+                "能量",
+                "密度",
+                "节奏",
+                "响度",
+                "力度",
+                "克制",
+                "声部",
+                "进入",
+                "撤",
+                "谐波层",
+            ),
+        ),
+        (
+            "Space/mix",
+            (
+                "space",
+                "register",
+                "stereo",
+                "foreground",
+                "background",
+                "空间",
+                "音区",
+                "立体声",
+                "前景",
+                "近景",
+                "中景",
+                "远景",
+                "声像",
+                "混响",
+                "频段",
+                "低频",
+                "声源",
+            ),
+        ),
+    )
+    for axis, tokens in axes:
+        for token in tokens:
+            if token in normalized:
+                return axis, f"semantic marker '{token}'"
+    return None
+
+
+def _compile_stable_audio_prompt(
+    intent: MusicGenerationIntent,
+) -> _StablePromptCompilation:
+    """Compile a bounded Stable Audio prompt from complete semantic units.
+
+    Stable Audio benefits from a concise musical brief, not the provider-
+    neutral intent serialized wholesale.  This projection retains the core
+    audible decisions and reports every provider-local approximation or
+    omission; it never mutates the frozen intent.
+    """
+
+    coverage: dict[str, _StableCoverageDecision] = {}
+    source_paths: list[str] = []
+    identity = intent.identity
+
+    genre, genre_compressed = _stable_semantic_excerpt(
+        identity.genre,
+        max_characters=180,
+    )
+    if not genre:
+        _raise_projection_error(
+            "Stable Audio cannot preserve the music type as a complete semantic unit",
+            code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+        )
+    coverage["identity.genre"] = _StableCoverageDecision(
+        status="APPROXIMATE" if genre_compressed else "COMPILED",
+        budget_outcome="compressed" if genre_compressed else "kept",
+        reason=(
+            "Music type is represented by complete leading semantic units; later units were omitted."
+            if genre_compressed
+            else "Music type is retained as a complete Stable Audio prompt unit."
+        ),
+    )
+    source_paths.append("intent.identity.genre")
+
+    mood, mood_compressed = _stable_semantic_excerpt(
+        intent.creative_goal,
+        max_characters=200,
+    )
+    if not mood:
+        for index, candidate in enumerate(intent.emotional_causality):
+            mood, _ = _stable_semantic_excerpt(
+                candidate,
+                max_characters=200,
+            )
+            if mood:
+                mood_compressed = True
+                source_paths.append(f"intent.emotional_causality[{index}]")
+                break
+    else:
+        source_paths.append("intent.creative_goal")
+    if not mood:
+        _raise_projection_error(
+            "Stable Audio cannot preserve the emotional direction as a complete semantic unit",
+            code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+        )
+    coverage["creative_goal"] = _StableCoverageDecision(
+        status="APPROXIMATE" if mood_compressed else "COMPILED",
+        budget_outcome="compressed" if mood_compressed else "kept",
+        reason=(
+            "Emotional direction is represented by a complete source-backed unit; additional wording was omitted."
+            if mood_compressed
+            else "Emotional direction is retained as a complete Stable Audio prompt unit."
+        ),
+    )
+
+    instruments, instruments_compressed = _stable_pack_whole_items(
+        identity.instrumentation,
+        max_items=_STABLE_AUDIO_MAX_PRIMARY_INSTRUMENTS,
+        max_characters=240,
+    )
+    if instruments:
+        instrument_text = "; ".join(instruments)
+        instrument_status: Literal["COMPILED", "APPROXIMATE"] = (
+            "APPROXIMATE" if instruments_compressed else "COMPILED"
+        )
+        instrument_outcome: Literal["kept", "compressed"] = (
+            "compressed" if instruments_compressed else "kept"
+        )
+        instrument_reason = (
+            "Only the primary whole instrumentation items fit the Stable Audio brief; no item was sliced."
+            if instruments_compressed
+            else "All reviewed instrumentation items are retained."
+        )
+    else:
+        instrument_text = "provider-selected within the declared music type"
+        instrument_status = "APPROXIMATE"
+        instrument_outcome = "compressed"
+        instrument_reason = (
+            "No complete reviewed instrument item fit the provider-local budget; instrumentation is inferred from type."
+        )
+    coverage["identity.instrumentation"] = _StableCoverageDecision(
+        status=instrument_status,
+        budget_outcome=instrument_outcome,
+        reason=instrument_reason,
+    )
+    source_paths.append("intent.identity.instrumentation")
+
+    key_mode, key_compressed = _stable_semantic_excerpt(
+        identity.key_mode,
+        max_characters=180,
+    )
+    if not key_mode:
+        _raise_projection_error(
+            "Stable Audio cannot preserve tonality as a complete semantic unit",
+            code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+        )
+    coverage["identity.bpm"] = _StableCoverageDecision(
+        status="COMPILED",
+        budget_outcome="kept",
+        reason="Reviewed BPM is retained exactly.",
+    )
+    coverage["identity.meter"] = _StableCoverageDecision(
+        status="COMPILED",
+        budget_outcome="kept",
+        reason="Reviewed meter is retained with the tempo.",
+    )
+    coverage["identity.key_mode"] = _StableCoverageDecision(
+        status="APPROXIMATE" if key_compressed else "COMPILED",
+        budget_outcome="compressed" if key_compressed else "kept",
+        reason=(
+            "Tonality is represented by complete leading semantic units; later wording was omitted."
+            if key_compressed
+            else "Reviewed tonality is retained."
+        ),
+    )
+    source_paths.extend(
+        ("intent.identity.bpm", "intent.identity.meter", "intent.identity.key_mode")
+    )
+
+    motif_source, motif, motif_compressed = _stable_motif(intent)
+    coverage["sound.motif"] = _StableCoverageDecision(
+        status="APPROXIMATE" if motif_compressed else "COMPILED",
+        budget_outcome="compressed" if motif_compressed else "kept",
+        reason=(
+            "A complete source-backed motif unit or deterministic primary-instrument fallback is used; the wider action list is omitted."
+            if motif_compressed
+            else "A complete reviewed motif unit is retained."
+        ),
+    )
+    source_paths.append(f"intent.{motif_source}")
+
+    dynamic_values = _stable_unique(
+        value
+        for value in (identity.dynamic_arc, intent.sound.dynamic_strategy)
+        if value
+    )
+    dynamics, _ = _stable_pack_whole_items(
+        dynamic_values,
+        max_items=2,
+        max_characters=240,
+    )
+    if not dynamics:
+        dynamics = ("follow the ordered section-energy contour",)
+        dynamics_compressed = True
+    dynamic_text = "; ".join(dynamics)
+    for path, value in (
+        ("identity.dynamic_arc", identity.dynamic_arc),
+        ("sound.dynamic_strategy", intent.sound.dynamic_strategy),
+    ):
+        if not value:
+            continue
+        included = _stable_normalize_text(value) in dynamics
+        coverage[path] = _StableCoverageDecision(
+            status="COMPILED" if included else "APPROXIMATE",
+            budget_outcome="kept" if included else "compressed",
+            reason=(
+                "The complete dynamic instruction is retained."
+                if included
+                else "This dynamic wording is omitted; the section-energy contour and retained dynamic arc approximate it."
+            ),
+        )
+        source_paths.append(f"intent.{path}")
+
+    space_values = _stable_unique(
+        value
+        for value in (identity.mix_perspective, intent.sound.spatial_strategy)
+        if value
+    )
+    spaces, _ = _stable_pack_whole_items(
+        space_values,
+        max_items=2,
+        max_characters=240,
+    )
+    if not spaces:
+        spaces = ("keep the primary instrument foregrounded and preserve dynamic headroom",)
+        spaces_compressed = True
+    space_text = "; ".join(spaces)
+    for path, value in (
+        ("identity.mix_perspective", identity.mix_perspective),
+        ("sound.spatial_strategy", intent.sound.spatial_strategy),
+    ):
+        if not value:
+            continue
+        included = _stable_normalize_text(value) in spaces
+        coverage[path] = _StableCoverageDecision(
+            status="COMPILED" if included else "APPROXIMATE",
+            budget_outcome="kept" if included else "compressed",
+            reason=(
+                "The complete spatial or mix instruction is retained."
+                if included
+                else "This spatial wording is omitted; the retained mix/space instruction approximates it."
+            ),
+        )
+        source_paths.append(f"intent.{path}")
+
+    energy_tokens = [
+        f"S{index + 1}={section.energy:.2f}"
+        for index, section in enumerate(intent.sections)
+    ]
+    energy_line = " > ".join(energy_tokens)
+    for section in intent.sections:
+        energy_path = f"sections[{section.id}].energy"
+        actions_path = f"sections[{section.id}].sound_actions"
+        coverage[energy_path] = _StableCoverageDecision(
+            status="COMPILED",
+            budget_outcome="kept",
+            reason="Every reviewed section energy is retained positionally in the form-energy contour.",
+        )
+        mapped_actions: list[str] = []
+        dropped_actions: list[str] = []
+        for action_index, action in enumerate(section.sound_actions):
+            item_path = f"{actions_path}[{action_index}]"
+            mapping = _stable_action_mapping(action, motif=motif)
+            if mapping is None:
+                coverage[item_path] = _StableCoverageDecision(
+                    status="UNSUPPORTED",
+                    budget_outcome="dropped",
+                    reason="No motif, dynamic, or spatial mapping evidence exists for this omitted action.",
+                )
+                dropped_actions.append(item_path)
+                continue
+            axis, evidence = mapping
+            exact = evidence == "exact selected motif"
+            coverage[item_path] = _StableCoverageDecision(
+                status="COMPILED" if exact else "APPROXIMATE",
+                budget_outcome="kept" if exact else "compressed",
+                reason=(
+                    f"Mapped to the retained {axis} prompt atom by {evidence}; action-specific wording may be compressed."
+                ),
+            )
+            mapped_actions.append(f"{item_path}->{axis}")
+            source_paths.append(f"intent.{item_path}")
+        if mapped_actions:
+            coverage[actions_path] = _StableCoverageDecision(
+                status="APPROXIMATE",
+                budget_outcome="compressed",
+                reason=(
+                    "Mapped actions: "
+                    + ", ".join(mapped_actions)
+                    + (
+                        "; explicitly dropped: " + ", ".join(dropped_actions)
+                        if dropped_actions
+                        else "; no action item was silently omitted"
+                    )
+                ),
+            )
+        else:
+            coverage[actions_path] = _StableCoverageDecision(
+                status="UNSUPPORTED",
+                budget_outcome="dropped",
+                reason="No section action maps to a retained motif, dynamic, or spatial prompt atom.",
+            )
+        source_paths.append(f"intent.{energy_path}")
+
+    mandatory_lines = [
+        "Mode: original instrumental; no lead vocal or lyrics.",
+        _stable_prompt_line("Type", genre),
+        _stable_prompt_line("Mood", mood),
+        _stable_prompt_line("Primary instruments", instrument_text),
+        _stable_prompt_line("Tempo", f"{identity.bpm} BPM; {identity.meter}"),
+        _stable_prompt_line("Tonality", key_mode),
+        _stable_prompt_line("Motif", motif),
+        _stable_prompt_line("Dynamic arc", dynamic_text),
+        _stable_prompt_line("Space/mix", space_text),
+        _stable_prompt_line("Form energy", energy_line),
+    ]
+    coverage["vocal.decision"] = _StableCoverageDecision(
+        status="COMPILED",
+        budget_outcome="kept",
+        reason="Instrumental mode and the no-vocal boundary are explicit in the prompt.",
+    )
+    coverage["target_duration_ms"] = _StableCoverageDecision(
+        status="DIRECT",
+        budget_outcome="kept",
+        reason="Requested duration is sent as the Stable Audio duration field.",
+    )
+    source_paths.extend(("intent.vocal.decision", "intent.target_duration_ms"))
+
+    for requirement in intent.requirements:
+        if requirement.enforcement_surface != "provider_creative":
+            continue
+        path = f"requirements[{requirement.id}]"
+        if requirement.id == "duration-delivery":
+            coverage[path] = _StableCoverageDecision(
+                status="DIRECT",
+                budget_outcome="kept",
+                reason="Duration delivery is represented by the dedicated provider duration field.",
+            )
+            source_paths.append(f"intent.{path}")
+            continue
+        if requirement.criticality != "MUST":
+            coverage[path] = _StableCoverageDecision(
+                status="UNSUPPORTED",
+                budget_outcome="dropped",
+                reason=(
+                    "Optional provider wording is omitted from the bounded Stable Audio brief; the frozen upstream requirement remains intact."
+                ),
+            )
+            continue
+
+        statement = _stable_normalize_text(requirement.statement)
+        compressed = False
+        if requirement.approximation_allowed:
+            statement, compressed = _stable_semantic_excerpt(
+                statement,
+                max_characters=180,
+            )
+        if not statement:
+            _raise_projection_error(
+                "Stable Audio cannot preserve a mandatory provider requirement as a complete semantic unit",
+                code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+            )
+        mandatory_lines.append(_stable_prompt_line("Must", statement))
+        coverage[path] = _StableCoverageDecision(
+            status="APPROXIMATE" if compressed else "COMPILED",
+            budget_outcome="compressed" if compressed else "kept",
+            reason=(
+                "Approximation was explicitly allowed; complete leading semantic units are retained."
+                if compressed
+                else "The mandatory provider requirement is retained without clipping."
+            ),
+        )
+        source_paths.append(f"intent.{path}")
+
+    mandatory_prompt = "\n".join(mandatory_lines)
+    if len(mandatory_prompt) > _STABLE_AUDIO_PROMPT_MAX_CHARACTERS:
+        _raise_projection_error(
+            "Stable Audio cannot preserve the mandatory musical brief inside 1600 characters",
+            code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+        )
+
+    avoid_source = _stable_unique((*intent.prohibited, *intent.sound.avoid))
+    prompt_lines = list(mandatory_lines)
+    if avoid_source:
+        remaining = (
+            _STABLE_AUDIO_PROMPT_MAX_CHARACTERS
+            - len(mandatory_prompt)
+            - len("\nAvoid: .")
+        )
+        selected_avoids, _ = _stable_pack_whole_items(
+            avoid_source,
+            max_items=_STABLE_AUDIO_MAX_AVOIDS,
+            max_characters=max(0, min(220, remaining)),
+        )
+        if selected_avoids:
+            prompt_lines.append(
+                _stable_prompt_line("Avoid", "; ".join(selected_avoids))
+            )
+        selected_avoid_set = set(selected_avoids)
+        for collection_path, values in (
+            ("prohibited", intent.prohibited),
+            ("sound.avoid", intent.sound.avoid),
+        ):
+            for index, value in enumerate(values):
+                item_path = f"{collection_path}[{index}]"
+                selected = _stable_normalize_text(value) in selected_avoid_set
+                coverage[item_path] = _StableCoverageDecision(
+                    status="COMPILED" if selected else "UNSUPPORTED",
+                    budget_outcome="kept" if selected else "dropped",
+                    reason=(
+                        "This whole avoid item is retained in the bounded Avoid atom."
+                        if selected
+                        else "This whole avoid item is omitted; it was not sliced or represented by another item."
+                    ),
+                )
+                if selected:
+                    source_paths.append(f"intent.{item_path}")
+
+    prompt = "\n".join(prompt_lines)
+    if len(prompt) > _STABLE_AUDIO_PROMPT_MAX_CHARACTERS:
+        _raise_projection_error(
+            "Stable Audio prompt exceeded its complete-semantic-unit boundary",
+            code="STABLE_AUDIO_PROMPT_BUDGET_EXCEEDED",
+        )
+    return _StablePromptCompilation(
+        prompt=prompt,
+        coverage=coverage,
+        source_paths=_stable_unique(source_paths),
+        motif_value=motif,
+    )
+
+
+def _stable_audio_coverage(
+    intent: MusicGenerationIntent,
+    *,
+    compilation: _StablePromptCompilation,
+) -> tuple[IntentProjectionCoverage, ...]:
+    coverage: list[IntentProjectionCoverage] = []
+
+    def add(
+        path: str,
+        value: object,
+        criticality: Literal["MUST", "SHOULD"],
+        *,
+        provider_path: str = "prompt",
+    ) -> None:
+        decision = compilation.coverage[path]
+        coverage.append(
+            coverage_item(
+                intent_path=path,
+                value=value,
+                criticality=criticality,
+                status=decision.status,
+                provider_paths=(
+                    ()
+                    if decision.status == "UNSUPPORTED"
+                    else (provider_path,)
+                ),
+                reason=decision.reason,
+                budget_outcome=decision.budget_outcome,
+            )
+        )
+
+    add("identity.genre", intent.identity.genre, "MUST")
+    add("identity.instrumentation", intent.identity.instrumentation, "MUST")
+    add("target_duration_ms", intent.target_duration_ms, "SHOULD", provider_path="duration")
+    add("vocal.decision", intent.vocal.decision, "MUST")
+    add("creative_goal", intent.creative_goal, "SHOULD")
+    add("identity.bpm", intent.identity.bpm, "SHOULD")
+    add("identity.meter", intent.identity.meter, "SHOULD")
+    add("identity.key_mode", intent.identity.key_mode, "SHOULD")
+    add("sound.motif", compilation.motif_value, "SHOULD")
+    for path, value in (
+        ("identity.dynamic_arc", intent.identity.dynamic_arc),
+        ("sound.dynamic_strategy", intent.sound.dynamic_strategy),
+        ("identity.mix_perspective", intent.identity.mix_perspective),
+        ("sound.spatial_strategy", intent.sound.spatial_strategy),
+    ):
+        if path in compilation.coverage:
+            add(path, value, "SHOULD")
+    for collection_path, values in (
+        ("prohibited", intent.prohibited),
+        ("sound.avoid", intent.sound.avoid),
+    ):
+        for index, value in enumerate(values):
+            item_path = f"{collection_path}[{index}]"
+            if item_path in compilation.coverage:
+                add(item_path, value, "SHOULD")
+
+    for requirement in intent.requirements:
+        path = f"requirements[{requirement.id}]"
+        if (
+            requirement.enforcement_surface != "provider_creative"
+            or path not in compilation.coverage
+        ):
+            continue
+        provider_path = "duration" if requirement.id == "duration-delivery" else "prompt"
+        add(path, requirement, requirement.criticality, provider_path=provider_path)
+
+    for section in intent.sections:
+        energy_path = f"sections[{section.id}].energy"
+        actions_path = f"sections[{section.id}].sound_actions"
+        add(energy_path, section.energy, "MUST")
+        add(actions_path, section.sound_actions, "MUST")
+        for index, action in enumerate(section.sound_actions):
+            item_path = f"{actions_path}[{index}]"
+            add(item_path, action, "SHOULD")
+    return tuple(coverage)
+
+
+def _stable_audio_lineage(
+    payload: dict[str, Any],
+    *,
+    compiler_version: str,
+    compilation: _StablePromptCompilation,
+) -> tuple[ProviderFieldLineage, ...]:
+    source_map: dict[str, tuple[str, ...]] = {
+        "prompt": compilation.source_paths,
+        "duration": ("projection_request.duration_ms",),
+        "model": ("route.model_id",),
+        "output_format": ("system_policy.audio_delivery_format",),
+    }
+    return tuple(
+        ProviderFieldLineage(
+            provider_path=key,
+            source_paths=source_map[key],
+            transform="approximate" if key == "prompt" else "direct",
+            compiler_version=compiler_version,
+            note=(
+                "Stable Audio provider-local compiler keeps complete semantic units within 1600 characters. It preserves type, mood, primary instruments, tempo, tonality, motif, dynamics, space, and ordered energy; prompt lineage includes only selected avoid items and section actions with explicit motif, dynamic, or spatial mapping evidence. Other items are reported as dropped in intent coverage."
+                if key == "prompt"
+                else "Direct Stable Audio provider field."
+            ),
+        )
+        for key in payload
     )
 
 
@@ -2196,20 +3221,15 @@ def _additional_provider_lineage(
     *,
     compiler_version: str,
     prompt_path: str,
+    prompt_source_paths: tuple[str, ...],
     prompt_note: str | None = None,
 ) -> tuple[ProviderFieldLineage, ...]:
     source_map: dict[str, tuple[str, ...]] = {
-        prompt_path: (
-            "intent.creative_summary",
-            "intent.identity",
-            "intent.sections",
-            "intent.sound",
-            "intent.vocal",
-            "intent.prohibited",
-        ),
+        prompt_path: prompt_source_paths,
         "lyrics": ("intent.lyrics.sections",),
         "model": ("route.model_id",),
         "n": ("system_policy.paid_output_count",),
+        "vocal_id": ("input_brief.voice_profile_id",),
         "duration": ("projection_request.duration_ms",),
         "output_format": ("system_policy.audio_delivery_format",),
     }
@@ -2237,11 +3257,7 @@ def _sunoapi_lineage(payload: dict[str, Any]) -> tuple[ProviderFieldLineage, ...
     sources: dict[str, tuple[str, ...]] = {
         "customMode": ("system_policy.reviewed_lyrics_only",),
         "instrumental": ("intent.vocal.decision",),
-        "model": (
-            "input_brief.creation_mode",
-            "intent.target_duration_ms",
-            "intent.identity",
-        ),
+        "model": ("system_policy.latest_sunoapi_model",),
         "callBackUrl": ("system_policy.local_polling_only",),
         "style": (
             "intent.identity",
@@ -2254,20 +3270,26 @@ def _sunoapi_lineage(payload: dict[str, Any]) -> tuple[ProviderFieldLineage, ...
         "title": ("input_brief.title",),
         "prompt": ("intent.lyrics.sections",),
         "negativeTags": ("intent.prohibited",),
+        "duration": ("intent.target_duration_ms",),
     }
     notes = {
-        "customMode": "Custom Mode prevents provider-side lyric invention.",
-        "model": "The Agent selects a documented model from frozen creative intent; the creator does not choose provider mechanics.",
+        "customMode": "Custom Mode submits the complete reviewed lyric prompt; returned audio still requires sung-lyrics verification.",
+        "model": "New ordinary requests are fixed to the latest documented SunoAPI.org model, V5_5; frozen historical jobs keep their original model.",
         "callBackUrl": (
             "Required-schema sentinel remains on the same provider origin. Callback delivery is ignored; authenticated record-info polling is the only completion truth."
         ),
-        "prompt": "In vocal Custom Mode this field contains strict reviewed lyrics after speaker-label sanitization.",
+        "prompt": "In vocal Custom Mode this field contains the complete reviewed lyrics after speaker-label sanitization; it does not prove the returned audio sang them faithfully.",
+        "duration": "V5_5 Custom Mode receives the reviewed whole-second target through its documented exact-duration field.",
     }
     return tuple(
         ProviderFieldLineage(
             provider_path=key,
             source_paths=sources[key],
-            transform=("direct" if key in {"instrumental", "prompt"} else "compiled"),
+            transform=(
+                "direct"
+                if key in {"instrumental", "prompt", "duration"}
+                else "compiled"
+            ),
             compiler_version=SUNOAPI_COMPILER_VERSION,
             note=notes.get(
                 key,

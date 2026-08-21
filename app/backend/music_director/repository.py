@@ -42,6 +42,23 @@ class JsonProjectRepository:
         self.trash_root = self.root / "_trash"
         self.trash_root.mkdir(parents=True, exist_ok=True)
 
+    def assert_storage_ready(self) -> None:
+        """Check that the repository directory is reachable without decoding projects.
+
+        This is intentionally a readiness probe, not an aggregate-integrity
+        audit.  Loading and validating every project belongs to the explicit
+        project/media audit endpoints; doing it in ``/api/health`` can make a
+        process health check compete with normal user requests.
+        """
+
+        try:
+            if not self.root.is_dir():
+                raise OSError("repository root is not a directory")
+            with os.scandir(self.root) as entries:
+                next(entries, None)
+        except OSError as exc:
+            raise RepositoryDataError("Project storage is not readable") from exc
+
     def save(self, project: CreativeProject) -> CreativeProject:
         destination = self._project_path(project.id)
         temporary = self.root / f".{project.id}.{uuid4().hex}.tmp"
@@ -119,6 +136,47 @@ class JsonProjectRepository:
             except Exception as exc:
                 raise RepositoryDataError(f"Project file {path.name} cannot be validated") from exc
         return sorted(projects, key=lambda project: project.updated_at, reverse=True)
+
+    def recovery_candidate_ids(self) -> list[str]:
+        """Find aggregates with in-process work without building every model graph.
+
+        Startup recovery only needs projects containing an active Run, Search,
+        Job, or Batch. Reading the raw status fields first keeps startup bounded
+        as completed history grows; candidates are still fully validated before
+        any state transition is written.
+        """
+
+        candidates: list[str] = []
+        for path in sorted(self.root.glob("*.json")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                project_id = str(payload["id"])
+                self._project_path(project_id)
+                needs_recovery = (
+                    any(
+                        run.get("status") in {"QUEUED", "RUNNING"}
+                        for run in payload.get("runs", [])
+                    )
+                    or any(
+                        search_round.get("status") == "RUNNING"
+                        for search_round in payload.get("search_rounds", [])
+                    )
+                    or any(
+                        job.get("status") == "SUBMITTING"
+                        for job in payload.get("generation_jobs", [])
+                    )
+                    or any(
+                        batch.get("status") == "RUNNING"
+                        for batch in payload.get("generation_batches", [])
+                    )
+                )
+            except Exception as exc:
+                raise RepositoryDataError(
+                    f"Project file {path.name} cannot be inspected for recovery"
+                ) from exc
+            if needs_recovery:
+                candidates.append(project_id)
+        return candidates
 
     def trash(self, project_id: str, *, deleted_at: datetime | None = None) -> dict:
         """Move an aggregate into a private recoverable trash area.
@@ -283,9 +341,54 @@ class JsonProjectRepository:
             raw = cls._migrate_v12(raw)
         if raw.get("schema_version") == 13:
             raw = cls._migrate_v13(raw)
-        if raw.get("schema_version") != 14:
+        if raw.get("schema_version") == 14:
+            raw = cls._migrate_v14(raw)
+        if raw.get("schema_version") == 15:
+            raw = cls._migrate_v15(raw)
+        if raw.get("schema_version") == 16:
+            raw = cls._migrate_v16(raw)
+        if raw.get("schema_version") != 17:
             raise ValueError(f"Unsupported schema_version: {raw.get('schema_version')}")
         return CreativeProject.model_validate(raw)
+
+    @staticmethod
+    def _migrate_v16(raw: dict) -> dict:
+        """Reserve display-only lyric translations without inventing text."""
+
+        raw = deepcopy(raw)
+        raw.setdefault("lyric_translations", [])
+        raw["schema_version"] = 17
+        return raw
+
+    @staticmethod
+    def _migrate_v15(raw: dict) -> dict:
+        """Add auditable Suno lyrics slots without inventing sung-text evidence."""
+
+        raw = deepcopy(raw)
+        for job in raw.get("generation_jobs", []):
+            lyrics_sha256 = None
+            if (
+                job.get("adapter") == "sunoapi_org"
+                and job.get("vocal_status") == "required"
+            ):
+                prompt = job.get("request_payload", {}).get("prompt")
+                if isinstance(prompt, str) and prompt.strip():
+                    lyrics_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            job.setdefault("lyrics_sha256", lyrics_sha256)
+        for take in raw.get("takes", []):
+            take.setdefault("lyrics_fidelity", None)
+        raw["schema_version"] = 16
+        return raw
+
+    @staticmethod
+    def _migrate_v14(raw: dict) -> dict:
+        """Add an empty audio-QC evidence slot without inventing measurements."""
+
+        raw = deepcopy(raw)
+        for take in raw.get("takes", []):
+            take.setdefault("audio_qc", None)
+        raw["schema_version"] = 15
+        return raw
 
     @staticmethod
     def _migrate_v13(raw: dict) -> dict:
@@ -562,6 +665,7 @@ class JsonProjectRepository:
         source = raw.setdefault("source", {})
         source.setdefault("creation_mode", cls._infer_creation_mode(source))
         source.setdefault("lyrics_language", "跟随创作描述")
+        source.setdefault("vocal_preference", "agent_decides")
         for run in raw.get("runs", []):
             outputs = run.setdefault("outputs", {})
             outputs.setdefault("song_plan", None)

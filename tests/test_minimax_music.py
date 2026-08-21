@@ -22,6 +22,7 @@ from app.backend.music_director.minimax_generation import (
     MINIMAX_COMPILER_VERSION,
     MINIMAX_DEFAULT_MODEL_ID,
     MINIMAX_OUTPUT_FORMAT,
+    _bounded_prompt_component,
     _normalized_lyric_tag,
     compile_minimax_generation_preflight,
 )
@@ -314,6 +315,22 @@ def test_rich_vocal_direction_compiles_within_minimax_prompt_budget() -> None:
     assert "Avoid:" in prompt
     assert first.payload["lyrics"] == second.payload["lyrics"]
     assert first.request_sha256 == second.request_sha256
+
+
+def test_minimax_prompt_budget_keeps_complete_units_or_drops_them() -> None:
+    source = (
+        "Creative direction: First complete sentence. "
+        "Second complete sentence. "
+        "Third sentence is deliberately too long to fit the remaining budget."
+    )
+
+    assert _bounded_prompt_component(source, 70) == (
+        "Creative direction: First complete sentence; Second complete sentence…"
+    )
+    assert _bounded_prompt_component(
+        "Supercalifragilisticexpialidocious",
+        10,
+    ) == ""
 
 
 def test_minimax_request_schema_rejects_a_usd_cap() -> None:

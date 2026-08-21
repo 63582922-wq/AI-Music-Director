@@ -28,10 +28,11 @@ from .sunoapi_adapter import (
 
 
 SUNOAPI_PRICING_SOURCE_URL = "https://docs.sunoapi.org/suno-api/generate-music"
-SUNOAPI_DOCUMENTATION_OBSERVED_AT = datetime(2026, 8, 9, tzinfo=timezone.utc)
+SUNOAPI_DOCUMENTATION_OBSERVED_AT = datetime(2026, 8, 16, tzinfo=timezone.utc)
 SUNOAPI_MAX_PROVIDER_SECONDS = 480
 SUNOAPI_V4_MAX_PROVIDER_SECONDS = 240
 SUNOAPI_V5_MAX_PROVIDER_SECONDS = 240
+SUNOAPI_V5_5_MIN_PROVIDER_SECONDS = 10
 SUNOAPI_V5_5_MAX_PROVIDER_SECONDS = 360
 SUNOAPI_STYLE_LIMIT = 1000
 SUNOAPI_V4_STYLE_LIMIT = 200
@@ -39,6 +40,11 @@ SUNOAPI_PROMPT_LIMIT = 5000
 SUNOAPI_V4_PROMPT_LIMIT = 3000
 SUNOAPI_TITLE_LIMIT = 100
 SUNOAPI_SHORT_TITLE_LIMIT = 80
+# Observed from real SunoAPI.org rejected submissions on 2026-08-12.  This is
+# an independent provider field, not the style budget.  Keep it explicit so a
+# locally compiled request cannot be rejected before music generation for a
+# deterministic, recoverable reason.
+SUNOAPI_NEGATIVE_TAGS_LIMIT = 500
 
 
 @dataclass(frozen=True)
@@ -47,7 +53,7 @@ class SunoApiGenerationPreflight:
     request_sha256: str
     model_id: str
     target_duration_ms: int
-    duration_contract: Literal["provider_inferred_target"]
+    duration_contract: Literal["exact_requested"]
     lyrics_sha256: str | None
     intent_coverage: tuple[IntentProjectionCoverage, ...]
     projection_loss: ProjectionLossReport
@@ -61,6 +67,8 @@ class SunoApiGenerationPreflight:
 @dataclass(frozen=True)
 class _SunoStyleCompilation:
     style: str
+    genre_outcome: Literal["kept", "compressed"]
+    instrumentation_outcome: Literal["kept", "compressed"]
     sound_action_outcomes: tuple[tuple[str, Literal["kept", "compressed"]], ...]
     role_instruction_outcome: Literal["none", "kept", "dropped"]
     requirement_outcomes: tuple[
@@ -73,6 +81,12 @@ class _SunoStyleCompilation:
     ]
 
 
+@dataclass(frozen=True)
+class _SunoNegativeTagsCompilation:
+    text: str
+    outcome: Literal["none", "kept", "compressed"]
+
+
 def compile_sunoapi_generation_preflight_from_intent(
     *,
     intent: MusicGenerationIntent,
@@ -83,10 +97,12 @@ def compile_sunoapi_generation_preflight_from_intent(
 ) -> SunoApiGenerationPreflight:
     """Compile one exact, zero-network SunoAPI.org request.
 
-    The model is selected from the frozen creation mode, duration, and music
-    identity.  The creator never chooses provider mechanics.  Custom Mode is
-    mandatory so a vocal request sends the reviewed words as strict lyrics;
-    provider-side lyric invention is never enabled.
+    New ordinary requests are fixed to the latest documented model, V5_5.  Old
+    frozen Jobs keep their original model and payload and execute through the
+    adapter without entering this compiler. Custom Mode is mandatory so a vocal
+    request sends the reviewed words as the complete lyric prompt. Provider
+    delivery still requires per-output sung-lyrics verification; provider-side
+    lyric invention is never enabled.
     """
 
     if intent.vocal_decision not in {"required", "forbidden"}:
@@ -104,6 +120,11 @@ def compile_sunoapi_generation_preflight_from_intent(
             "SunoAPI.org projection selected an unsupported model",
             code="SUNOAPI_MODEL_UNSUPPORTED",
         )
+    if selected_model != SUNOAPI_DEFAULT_MODEL_ID:
+        raise GenerationPreflightError(
+            "新的 SunoAPI.org 普通生成固定使用 V5_5；旧模型只用于恢复已经冻结的历史任务",
+            code="SUNOAPI_NEW_GENERATION_REQUIRES_V5_5",
+        )
     maximum_seconds = {
         "V4": SUNOAPI_V4_MAX_PROVIDER_SECONDS,
         "V4_5": SUNOAPI_MAX_PROVIDER_SECONDS,
@@ -114,9 +135,9 @@ def compile_sunoapi_generation_preflight_from_intent(
         "V5": SUNOAPI_V5_MAX_PROVIDER_SECONDS,
         "V5_5": SUNOAPI_V5_5_MAX_PROVIDER_SECONDS,
     }[selected_model]
-    if target_seconds > maximum_seconds:
+    if not SUNOAPI_V5_5_MIN_PROVIDER_SECONDS <= target_seconds <= maximum_seconds:
         raise GenerationPreflightError(
-            "SunoAPI.org cannot safely represent this work in one documented generation",
+            "SunoAPI.org V5_5 单次生成只支持 10–360 秒，请先调整目标长度",
             code="SUNOAPI_DURATION_UNSUPPORTED",
         )
 
@@ -137,6 +158,7 @@ def compile_sunoapi_generation_preflight_from_intent(
         "callBackUrl": SUNOAPI_POLLING_CALLBACK_URL,
         "style": style_compilation.style,
         "title": provider_title,
+        "duration": target_seconds,
     }
     lyrics_sha256: str | None = None
     if intent.vocal_decision == "required":
@@ -153,16 +175,15 @@ def compile_sunoapi_generation_preflight_from_intent(
             )
         payload["prompt"] = lyrics
         lyrics_sha256 = hashlib.sha256(lyrics.encode("utf-8")).hexdigest()
-    if intent.prohibited:
-        negative_tags = ", ".join(_stable_unique(intent.prohibited))
-        # The provider documents this independent field but publishes no
-        # character limit. Do not reuse the style limit as an invented gate.
-        payload["negativeTags"] = negative_tags
+    negative_tags_compilation = _compile_negative_tags(intent.prohibited)
+    if negative_tags_compilation.text:
+        payload["negativeTags"] = negative_tags_compilation.text
 
     coverage = _coverage(
         intent,
         includes_lyrics=intent.vocal_decision == "required",
         style_compilation=style_compilation,
+        negative_tags_outcome=negative_tags_compilation.outcome,
     )
     loss = projection_loss_report(intent, coverage)
     if not loss.passed:
@@ -176,7 +197,7 @@ def compile_sunoapi_generation_preflight_from_intent(
         request_sha256=canonical_sha256(payload),
         model_id=selected_model,
         target_duration_ms=intent.target_duration_ms,
-        duration_contract="provider_inferred_target",
+        duration_contract="exact_requested",
         lyrics_sha256=lyrics_sha256,
         intent_coverage=coverage,
         projection_loss=loss,
@@ -190,35 +211,15 @@ def select_sunoapi_model(
     *,
     creation_mode: str,
 ) -> str:
-    """Return an auditable heuristic choice, not a claim of measured quality."""
+    """Select V5_5 for every new ordinary request.
 
-    mode = creation_mode.casefold()
-    target_seconds = max(1, round(intent.target_duration_ms / 1000))
-    identity_text = " ".join(
-        (
-            intent.identity.genre,
-            *intent.identity.texture,
-            intent.identity.dynamic_arc,
-        )
-    ).casefold()
-    structured = mode in {
-        "screen_score",
-        "game_score",
-        "functional_music",
-    }
-    experimental = mode in {"experimental_sound", "remix_arrangement"} or any(
-        token in identity_text
-        for token in ("experimental", "hybrid", "fusion", "实验", "融合", "先锋")
-    )
-    if structured:
-        return "V4_5ALL"
-    if experimental:
-        return "V4_5PLUS"
-    if target_seconds > SUNOAPI_V4_MAX_PROVIDER_SECONDS:
-        # The documentation explicitly grants V4.5 variants up to eight
-        # minutes, while it does not publish a V5 duration window on the
-        # generation reference page.  Prefer the documented long-form route.
-        return "V4_5"
+    ``intent`` and ``creation_mode`` remain in the signature because they are
+    part of the stable projection call contract. They no longer silently move
+    a creator onto an older model. Compatibility is checked explicitly before
+    authorization instead.
+    """
+
+    _ = intent, creation_mode
     return SUNOAPI_DEFAULT_MODEL_ID
 
 
@@ -236,36 +237,73 @@ def _compile_style(
     """
 
     identity = intent.identity
-    instrumentation = ",".join(_stable_unique(identity.instrumentation))
-    if not instrumentation:
+    instrumentation_source = _stable_unique(identity.instrumentation)
+    if not instrumentation_source:
         raise GenerationPreflightError(
             "SunoAPI.org projection requires reviewed instrumentation",
             code="SUNOAPI_INSTRUMENTATION_REQUIRED",
         )
-    energy_arc = ",".join(
-        f"{section.order + 1}{_section_role_code(section.role)}@{section.energy:.2f}"
-        for section in intent.sections
+    energy_arc = ",".join(f"{section.energy:g}" for section in intent.sections)
+    pulse = "/".join(
+        value
+        for value in (
+            f"{identity.bpm}BPM",
+            _suno_semantic_excerpt(identity.key_mode, max_characters=36),
+            _suno_semantic_excerpt(identity.meter, max_characters=16),
+        )
+        if value
     )
-    parts = [
-        "G:" + _normalized_atom(identity.genre),
-        "I:" + instrumentation,
-        "Pulse:"
-        + "/".join(
-            value
-            for value in (
-                f"{identity.bpm}BPM",
-                identity.key_mode,
-                identity.meter,
-            )
-            if value
-        ),
-        "Arc:" + energy_arc,
+    fixed_parts = ["P:" + pulse, "E:" + energy_arc]
+    vocal_summary = _suno_vocal_summary(intent)
+    if vocal_summary:
+        fixed_parts.append("V:" + vocal_summary)
+
+    # The style field is a provider projection, not the creative source of
+    # truth.  Reserve space for every section before choosing concise genre and
+    # instrumentation renderings.  This prevents one verbose identity field
+    # from making the whole 10-section work look incompatible.
+    action_token_budget = 1 if max_characters <= SUNOAPI_V4_STYLE_LIMIT else 3
+    minimum_action_atoms = [
+        f"A{section.order + 1}:"
+        + _suno_controlled_action_summary(
+            section.sound_actions,
+            max_tokens=action_token_budget,
+        )
+        for section in intent.sections
     ]
-    if len(";".join(parts)) > max_characters:
+    action_reserve = sum(1 + len(atom) for atom in minimum_action_atoms)
+    identity_budget = (
+        max_characters
+        - len(";".join(fixed_parts))
+        - action_reserve
+        - 4  # separators and G:/I: labels
+    )
+    if identity_budget < 12:
         raise GenerationPreflightError(
-            "Core genre, instrumentation and energy arc cannot fit the selected SunoAPI.org model",
+            "The selected SunoAPI.org model cannot carry the reviewed section map",
             code="SUNOAPI_CORE_STYLE_LIMIT_EXCEEDED",
         )
+    genre_budget = max(5, min(160, identity_budget * 2 // 5))
+    instrumentation_budget = max(5, identity_budget - genre_budget)
+    genre = _suno_genre_summary(identity.genre, max_characters=genre_budget)
+    instrumentation = _suno_instrumentation_summary(
+        instrumentation_source,
+        max_characters=instrumentation_budget,
+    )
+    if not genre or not instrumentation:
+        raise GenerationPreflightError(
+            "SunoAPI.org cannot safely summarize the reviewed music identity",
+            code="SUNOAPI_CORE_STYLE_LIMIT_EXCEEDED",
+        )
+    genre_outcome: Literal["kept", "compressed"] = (
+        "kept" if genre == _normalized_atom(identity.genre) else "compressed"
+    )
+    instrumentation_outcome: Literal["kept", "compressed"] = (
+        "kept"
+        if instrumentation == ",".join(instrumentation_source)
+        else "compressed"
+    )
+    parts = ["G:" + genre, "I:" + instrumentation, *fixed_parts]
 
     provider_requirements = [
         requirement
@@ -286,13 +324,30 @@ def _compile_style(
         if role_instruction
         else ""
     )
-    # Protect room for one auditable action summary per section and the compact
-    # singer-role guidance before lower-priority production detail is considered.
-    action_reserve = sum(8 for _ in intent.sections) + max(0, len(intent.sections) - 1)
+    if len(";".join(parts)) + action_reserve > max_characters:
+        raise GenerationPreflightError(
+            "The controlled section map cannot fit the selected SunoAPI.org style budget",
+            code="SUNOAPI_CORE_STYLE_LIMIT_EXCEEDED",
+        )
+
+    standard_requirement_ids = {
+        "intent-fact",
+        "duration-delivery",
+        "creation-mode",
+        "vocal-decision",
+        "lyrics-language",
+        "vocal-preference",
+    }
     for requirement in provider_requirements:
         if requirement.criticality != "MUST":
             continue
         path = f"requirements[{requirement.id}]"
+        if requirement.id in standard_requirement_ids:
+            if requirement.id == "vocal-preference":
+                requirement_outcomes.append((path, "APPROXIMATE", "kept"))
+            else:
+                requirement_outcomes.append((path, "COMPILED", "kept"))
+            continue
         atom = "M:" + _normalized_atom(requirement.statement)
         available = (
             max_characters
@@ -309,8 +364,8 @@ def _compile_style(
                 "A non-approximable mandatory requirement cannot fit the selected SunoAPI.org model",
                 code="SUNOAPI_MANDATORY_REQUIREMENT_LIMIT_EXCEEDED",
             )
-        compact = _compact_semantic_text(
-            requirement.statement,
+        compact = _pack_complete_semantic_units(
+            (requirement.statement,),
             max_characters=max(0, available - 2),
         )
         if not compact:
@@ -332,44 +387,35 @@ def _compile_style(
 
     sound_action_outcomes: list[tuple[str, Literal["kept", "compressed"]]] = []
     for index, section in enumerate(intent.sections):
-        remaining_sections = len(intent.sections) - index
         available_total = max_characters - len(";".join(parts)) - 1
-        reserve_for_later = max(0, remaining_sections - 1) * 8
+        reserve_for_later = sum(
+            1 + len(atom) for atom in minimum_action_atoms[index + 1 :]
+        )
         fair_budget = max(0, available_total - reserve_for_later)
         prefix = f"A{section.order + 1}:"
-        full_actions = "|".join(
-            _normalized_atom(action) for action in section.sound_actions
-        )
+        action_units = tuple(_normalized_atom(action) for action in section.sound_actions)
+        full_actions = "|".join(action_units)
         full_atom = prefix + full_actions
-        if len(full_atom) <= fair_budget:
+        if (
+            len(action_units) <= 2
+            and len(full_atom) <= min(fair_budget, 80)
+        ):
             parts.append(full_atom)
             sound_action_outcomes.append((section.id, "kept"))
             continue
-        compact = _compact_semantic_text(
-            full_actions,
-            max_characters=max(0, fair_budget - len(prefix)),
+        compact = _suno_controlled_action_summary(
+            section.sound_actions,
+            max_tokens=action_token_budget,
         )
-        if not compact:
+        if not compact or len(prefix + compact) > fair_budget:
             raise GenerationPreflightError(
-                "Section sound actions cannot fit even the compressed SunoAPI.org style budget",
+                "The controlled section action summary cannot fit the SunoAPI.org style budget",
                 code="SUNOAPI_CORE_STYLE_LIMIT_EXCEEDED",
             )
         parts.append(prefix + compact)
         sound_action_outcomes.append((section.id, "compressed"))
 
     optional_parts = [
-        "V:"
-        + "/".join(
-            _normalized_atom(value)
-            for value in (
-                intent.vocal.voice_role,
-                intent.vocal.character,
-                intent.vocal.vocal_range,
-                intent.vocal.delivery,
-                intent.vocal.harmony_strategy,
-            )
-            if value
-        ),
         "X:" + ",".join(identity.texture),
         "A:" + identity.dynamic_arc,
         "Mix:" + identity.mix_perspective,
@@ -395,7 +441,8 @@ def _compile_style(
         )
     for part in optional_parts:
         atom = _normalized_atom(part)
-        if not atom.rstrip(":"):
+        prefix, separator, body = atom.partition(":")
+        if not atom or (separator and prefix and not body.strip()):
             continue
         candidate = ";".join((*parts, atom))
         if len(candidate) <= max_characters:
@@ -421,43 +468,267 @@ def _compile_style(
         )
     return _SunoStyleCompilation(
         style=style,
+        genre_outcome=genre_outcome,
+        instrumentation_outcome=instrumentation_outcome,
         sound_action_outcomes=tuple(sound_action_outcomes),
         role_instruction_outcome=role_instruction_outcome,
         requirement_outcomes=tuple(requirement_outcomes),
     )
 
 
+_SUNO_MUSIC_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("acoustic", ("acoustic", "原声")),
+    ("singer-songwriter", ("singer-songwriter", "songwriter", "唱作")),
+    ("pop", ("pop", "流行")),
+    ("rock", ("rock", "摇滚")),
+    ("folk", ("folk", "民谣")),
+    ("r&b", ("r&b", "rhythm and blues", "节奏布鲁斯")),
+    ("jazz", ("jazz", "爵士")),
+    ("electronic", ("electronic", "electronica", "电子")),
+    ("ambient", ("ambient", "氛围")),
+    ("cinematic", ("cinematic", "电影感", "影视")),
+    ("experimental", ("experimental", "实验")),
+    ("intimate", ("intimate", "亲密", "贴耳")),
+    ("restrained", ("restrained", "克制")),
+    ("piano", ("piano", "keys", "钢琴", "键盘")),
+    ("guitar", ("guitar", "吉他")),
+    ("bass", ("bass", "贝斯", "低音")),
+    ("strings", ("strings", "violin", "viola", "cello", "弦乐", "小提琴", "大提琴")),
+    ("drums", ("drum", "kick", "snare", "percussion", "鼓", "打击乐")),
+    ("synth", ("synth", "pad", "analog", "合成器", "铺底")),
+    ("vocals", ("vocal", "voice", "choir", "harmony", "人声", "主唱", "和声")),
+)
+
+_SUNO_ACTION_TAXONOMY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pno", ("piano", "keys", "钢琴", "键盘")),
+    ("gtr", ("guitar", "吉他")),
+    ("bass", ("bass", "贝斯", "低音")),
+    ("str", ("strings", "string", "violin", "viola", "cello", "弦乐", "小提琴", "大提琴")),
+    ("drm", ("drum", "kick", "snare", "percussion", "鼓", "打击乐")),
+    ("syn", ("synth", "pad", "analog", "合成器", "铺底")),
+    ("vox", ("vocal", "voice", "choir", "harmony", "人声", "主唱", "和声")),
+    ("add", ("enter", "add", "introduce", "加入", "进入", "引入")),
+    ("rise", ("rise", "lift", "build", "swell", "crescendo", "上升", "抬升", "渐强", "推进")),
+    ("drop", ("drop", "strip", "remove", "退出", "抽离", "减少")),
+    ("fade", ("fade", "decay", "release", "淡出", "衰减", "释放")),
+    ("sparse", ("sparse", "solo", "alone", "稀疏", "独奏", "留白")),
+    ("dense", ("dense", "full", "layer", "thicken", "密集", "饱满", "叠加")),
+    ("pulse", ("pulse", "groove", "rhythm", "pattern", "脉冲", "律动", "节奏")),
+    ("mod", ("key change", "modulat", "转调", "变调")),
+    ("wide", ("wide", "stereo", "widen", "加宽", "立体声")),
+    ("space", ("reverb", "delay", "room", "ambient", "混响", "延迟", "空间")),
+)
+
+
+def _suno_semantic_excerpt(value: str, *, max_characters: int) -> str:
+    normalized = re.sub(r"[—–]+", ";", _normalized_atom(value))
+    units = tuple(
+        unit.strip()
+        for unit in re.split(r"[;；。]", normalized)
+        if unit.strip()
+    )
+    return _pack_complete_semantic_units(units, max_characters=max_characters)
+
+
+def _suno_taxonomy_tokens(
+    value: str,
+    taxonomy: tuple[tuple[str, tuple[str, ...]], ...],
+) -> tuple[str, ...]:
+    source = value.casefold()
+    return tuple(
+        token
+        for token, markers in taxonomy
+        if any(marker in source for marker in markers)
+    )
+
+
+def _suno_genre_summary(value: str, *, max_characters: int) -> str:
+    normalized = _normalized_atom(value)
+    # Provider style prose should stay musical.  Long parenthetical rationale
+    # and em-dash commentary belong to the frozen intent, not the paid request.
+    if (
+        len(normalized) <= min(max_characters, 120)
+        and not re.search(r"[()（）—–]", normalized)
+    ):
+        return normalized
+    tokens = _suno_taxonomy_tokens(value, _SUNO_MUSIC_TAXONOMY)
+    controlled = _pack_complete_semantic_units(
+        tokens or ("original",),
+        max_characters=max_characters,
+    )
+    if controlled:
+        return controlled
+    return _suno_semantic_excerpt(value, max_characters=max_characters)
+
+
+def _suno_instrumentation_summary(
+    values: tuple[str, ...],
+    *,
+    max_characters: int,
+) -> str:
+    exact = ",".join(values)
+    if (
+        len(exact) <= min(max_characters, 240)
+        and all(len(value) <= 80 for value in values)
+    ):
+        return exact
+    tokens = _suno_taxonomy_tokens(" ".join(values), _SUNO_MUSIC_TAXONOMY)
+    instrument_tokens = tuple(
+        token
+        for token in tokens
+        if token in {"piano", "guitar", "bass", "strings", "drums", "synth", "vocals"}
+    )
+    return _pack_complete_semantic_units(
+        instrument_tokens or ("ensemble",),
+        max_characters=max_characters,
+    )
+
+
+def _suno_controlled_action_summary(
+    actions: tuple[str, ...],
+    *,
+    max_tokens: int,
+) -> str:
+    tokens = _suno_taxonomy_tokens(" ".join(actions), _SUNO_ACTION_TAXONOMY)
+    return "+".join((tokens or ("evolve",))[:max_tokens])
+
+
+def _suno_vocal_summary(intent: MusicGenerationIntent) -> str:
+    if intent.vocal_decision != "required":
+        return ""
+    source = " ".join(
+        value
+        for value in (intent.vocal.voice_role, intent.vocal.source_direction)
+        if value
+    ).casefold()
+    duet = any(token in source for token in ("duet", "male and female", "男女", "轮唱"))
+    female = any(token in source for token in ("female", "woman", "女声", "女主唱"))
+    male = any(token in source for token in ("male", "man", "男声", "男主唱"))
+    if duet or (female and male):
+        return "male+female duet"
+    if female:
+        return "female lead"
+    if male:
+        return "male lead"
+    return "original lead"
+
+
 def _normalized_atom(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip(" ,;/")
 
 
-def _compact_semantic_text(value: str, *, max_characters: int) -> str:
-    """Create a deterministic phrase summary for an explicit approximation."""
+def _pack_complete_semantic_units(
+    values: tuple[str, ...],
+    *,
+    max_characters: int,
+) -> str:
+    """Pack complete source-owned units; never synthesize substrings.
+
+    A section sound action, a requirement, and an avoidance are the smallest
+    auditable creative units in this compiler.  Punctuation inside one unit may
+    carry a time qualifier or musical subject, so it is deliberately not used
+    as a truncation boundary.
+    """
 
     if max_characters <= 0:
         return ""
-    normalized = _normalized_atom(value)
-    if len(normalized) <= max_characters:
-        return normalized
-    clauses = [
-        _normalized_atom(item)
-        for item in re.split(r"[，。；、,;|/]+", normalized)
-        if _normalized_atom(item)
-    ]
     selected: list[str] = []
-    for clause in clauses:
-        candidate = "·".join((*selected, clause))
+    for value in values:
+        unit = _normalized_atom(value)
+        if not unit:
+            continue
+        candidate = "·".join((*selected, unit))
         if len(candidate) <= max_characters:
-            selected.append(clause)
-    if selected:
-        return "·".join(selected)
-    if max_characters == 1:
-        return normalized[:1]
-    if max_characters <= 4:
-        return normalized[:max_characters]
-    head = max(1, (max_characters - 1) * 2 // 3)
-    tail = max_characters - head - 1
-    return normalized[:head] + "…" + (normalized[-tail:] if tail else "")
+            selected.append(unit)
+    return "·".join(selected)
+
+
+def _compile_negative_tags(values: tuple[str, ...]) -> _SunoNegativeTagsCompilation:
+    """Compile provider ``negativeTags`` without silently dropping safety scope.
+
+    The frozen intent remains the complete source of truth.  This field is only
+    one bounded provider projection: repeated legal/identity prohibitions are
+    represented by one explicit umbrella clause, while remaining creative
+    avoidances are retained in deterministic source order until the observed
+    provider boundary is reached.  If compression occurs, projection coverage
+    says so rather than claiming every original sentence was transmitted.
+    """
+
+    source = tuple(
+        value for value in _stable_unique(values) if _normalized_atom(value)
+    )
+    if not source:
+        return _SunoNegativeTagsCompilation(text="", outcome="none")
+    original = ", ".join(_normalized_atom(value) for value in source)
+    if len(original) <= SUNOAPI_NEGATIVE_TAGS_LIMIT:
+        return _SunoNegativeTagsCompilation(text=original, outcome="kept")
+
+    legal_markers = (
+        "模仿",
+        "复制",
+        "克隆",
+        "具名艺术家",
+        "具名歌手",
+        "既有歌曲",
+        "现有歌曲",
+        "真实人物声音",
+        "named artist",
+        "named singer",
+        "named work",
+        "existing song",
+        "real voice",
+        "parody",
+        "franchise",
+    )
+    role_markers = ("人声标签", "speaker label", "role label")
+    legal_present = any(
+        any(marker in value.casefold() for marker in legal_markers)
+        for value in source
+    )
+    role_present = any(
+        any(marker in value.casefold() for marker in role_markers)
+        for value in source
+    )
+    # These clauses are short, model-neutral and deliberately survive any
+    # creative-detail compression.  They are not a substitute for the system
+    # safety policy or source-rights checks; they only preserve the same intent
+    # in this provider-specific field.
+    mandatory: list[str] = []
+    if legal_present:
+        mandatory.append("no imitation or copying of named artists, works, or real voices")
+    if role_present:
+        mandatory.append("do not sing speaker or role labels as lyrics")
+
+    selected = list(mandatory)
+    selected_normalized = {item.casefold() for item in selected}
+    for raw in source:
+        atom = _normalized_atom(raw)
+        lower = atom.casefold()
+        if any(marker in lower for marker in legal_markers) or any(
+            marker in lower for marker in role_markers
+        ):
+            continue
+        if lower in selected_normalized:
+            continue
+        candidate = ", ".join((*selected, atom))
+        if len(candidate) <= SUNOAPI_NEGATIVE_TAGS_LIMIT:
+            selected.append(atom)
+            selected_normalized.add(lower)
+            continue
+        # The source avoidance is the smallest auditable unit.  Do not append a
+        # character fragment merely to fill the field boundary.
+        break
+
+    compiled = ", ".join(selected)
+    if not compiled or len(compiled) > SUNOAPI_NEGATIVE_TAGS_LIMIT:
+        # The mandatory safety clauses are intentionally short. Reaching this
+        # branch means a future edit changed them or the provider contract; fail
+        # before a paid request rather than truncating blind.
+        raise GenerationPreflightError(
+            "SunoAPI.org negative guidance cannot fit its documented provider boundary",
+            code="SUNOAPI_NEGATIVE_TAGS_LIMIT_EXCEEDED",
+        )
+    return _SunoNegativeTagsCompilation(text=compiled, outcome="compressed")
 
 
 def _section_role_code(role: str) -> str:
@@ -515,6 +786,7 @@ def _coverage(
     *,
     includes_lyrics: bool,
     style_compilation: _SunoStyleCompilation,
+    negative_tags_outcome: Literal["none", "kept", "compressed"],
 ) -> tuple[IntentProjectionCoverage, ...]:
     sound_action_outcomes = dict(style_compilation.sound_action_outcomes)
     requirement_outcomes = {
@@ -526,27 +798,45 @@ def _coverage(
             intent_path="identity.genre",
             value=intent.identity.genre,
             criticality="MUST",
-            status="COMPILED",
+            status=(
+                "COMPILED"
+                if style_compilation.genre_outcome == "kept"
+                else "APPROXIMATE"
+            ),
             provider_paths=("style",),
-            reason="Genre is preserved in the complete, locally bounded style field.",
-            budget_outcome="kept",
+            reason=(
+                "The reviewed genre is preserved in the bounded style field."
+                if style_compilation.genre_outcome == "kept"
+                else "The reviewed genre is represented by complete semantic units or controlled style tokens; the frozen intent remains the full source."
+            ),
+            budget_outcome=style_compilation.genre_outcome,
         ),
         coverage_item(
             intent_path="identity.instrumentation",
             value=intent.identity.instrumentation,
             criticality="MUST",
-            status="COMPILED",
+            status=(
+                "COMPILED"
+                if style_compilation.instrumentation_outcome == "kept"
+                else "APPROXIMATE"
+            ),
             provider_paths=("style",),
-            reason="All reviewed instrumentation is preserved in the style field.",
-            budget_outcome="kept",
+            reason=(
+                "All reviewed instrumentation is preserved in the style field."
+                if style_compilation.instrumentation_outcome == "kept"
+                else "Instrumentation is represented by a deterministic controlled instrument list; detailed arrangement remains in the frozen intent."
+            ),
+            budget_outcome=style_compilation.instrumentation_outcome,
         ),
         coverage_item(
             intent_path="target_duration_ms",
             value=intent.target_duration_ms,
             criticality="SHOULD",
-            status="APPROXIMATE",
-            provider_paths=("style",),
-            reason="The composition plan remains a target; ordinary generation does not promise an exact duration.",
+            status="DIRECT",
+            provider_paths=("duration",),
+            reason=(
+                "V5_5 Custom Mode receives the reviewed whole-second target through its documented duration field."
+            ),
         ),
         coverage_item(
             intent_path="vocal.decision",
@@ -571,7 +861,7 @@ def _coverage(
                 status="COMPILED",
                 provider_paths=("prompt",),
                 reason=(
-                    "Custom Mode uses prompt strictly as reviewed singable words. Only documented-style structural tags are emitted; singer labels are removed from words and represented as approximate style direction."
+                    "Custom Mode receives the complete reviewed singable words. Only documented-style structural tags are emitted; singer labels are removed from words and represented as approximate style direction. Actual sung adherence must be checked per returned output."
                 ),
             )
         )
@@ -593,6 +883,28 @@ def _coverage(
                     budget_outcome=("kept" if role_kept else "dropped"),
                 )
             )
+    if intent.prohibited:
+        coverage.append(
+            coverage_item(
+                intent_path="intent.prohibited",
+                value=intent.prohibited,
+                criticality="SHOULD",
+                status=(
+                    "COMPILED"
+                    if negative_tags_outcome == "kept"
+                    else "APPROXIMATE"
+                ),
+                provider_paths=(("negativeTags",) if negative_tags_outcome != "none" else ()),
+                reason=(
+                    "All reviewed avoidances are preserved in the bounded provider negativeTags field."
+                    if negative_tags_outcome == "kept"
+                    else "Repeated and lower-priority avoidances were deterministically compressed to the observed provider negativeTags boundary; frozen intent remains the complete source record."
+                ),
+                budget_outcome=(
+                    "kept" if negative_tags_outcome == "kept" else "compressed"
+                ),
+            )
+        )
     for requirement in intent.requirements:
         if requirement.enforcement_surface != "provider_creative":
             continue
@@ -601,14 +913,43 @@ def _coverage(
             path,
             ("UNSUPPORTED", "dropped"),
         )
+        if requirement.id == "vocal-preference" and status == "COMPILED":
+            # This vendor accepts a bounded style prompt, not a documented
+            # immutable singer/role field.  Keep the request visible without
+            # pretending the result is a guaranteed voice assignment.
+            status = "APPROXIMATE"
+        provider_paths: tuple[str, ...]
+        if status == "UNSUPPORTED":
+            provider_paths = ()
+        elif requirement.id == "duration-delivery":
+            provider_paths = ("duration",)
+        elif requirement.id in {"creation-mode", "vocal-decision"}:
+            provider_paths = ("instrumental",)
+        elif requirement.id == "lyrics-language":
+            provider_paths = ("prompt",)
+        elif requirement.id == "intent-fact" and includes_lyrics:
+            provider_paths = ("style", "prompt")
+        else:
+            provider_paths = ("style",)
         coverage.append(
             coverage_item(
                 intent_path=path,
                 value=requirement,
                 criticality=requirement.criticality,
                 status=status,
-                provider_paths=(() if status == "UNSUPPORTED" else ("style",)),
+                provider_paths=provider_paths,
                 reason=(
+                    "The user-selected lead-vocal target is passed as bounded style guidance; Custom Mode does not document a fixed singer-identity or per-line assignment field."
+                    if requirement.id == "vocal-preference" and budget_outcome != "dropped"
+                    else "V5_5 Custom Mode receives the requested whole-second target through its documented duration field."
+                    if requirement.id == "duration-delivery" and budget_outcome != "dropped"
+                    else "The creation and vocal mode are represented by the dedicated Custom Mode instrumental switch."
+                    if requirement.id in {"creation-mode", "vocal-decision"} and budget_outcome != "dropped"
+                    else "The reviewed lyric language is carried by the unchanged Custom Mode lyric prompt."
+                    if requirement.id == "lyrics-language" and budget_outcome != "dropped"
+                    else "The declared creative objective is represented across the bounded style and unchanged reviewed lyrics, without repeating Work Order prose."
+                    if requirement.id == "intent-fact" and budget_outcome != "dropped"
+                    else
                     "The provider-facing requirement was kept as a complete style atom."
                     if budget_outcome == "kept"
                     else "The requirement was deterministically compressed within its allowed approximation boundary."

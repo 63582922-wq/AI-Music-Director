@@ -639,6 +639,11 @@ def test_verified_provider_audio_becomes_a_physically_validated_take(tmp_path: P
     assert take.codec == "MP3"
     assert take.sample_rate_hz == 48_000
     assert take.duration_seconds is not None and 29.5 <= take.duration_seconds <= 30.5
+    assert take.audio_qc is not None
+    assert take.audio_qc.level == "TECHNICAL_ATTENTION"
+    assert take.audio_qc.sha256 == take.sha256
+    assert take.audio_qc.metrics.integrated_lufs is not None
+    assert take.audio_qc.metrics.true_peak_dbtp is not None
     assert take.deterministic_audio_analysis is not None
     assert take.quality_assessment is not None
     assert calls == ["/v1/user/subscription", "/v1/music"]
@@ -679,13 +684,12 @@ def test_local_analysis_failure_keeps_verified_audio_and_provider_call_count(
     _, claimed = service.claim_generation_job(job.id, _job_execution_request(job))
     assert claimed is True
 
-    def unavailable_analyzer(_content: bytes):
-        raise RuntimeError("offline analyzer unavailable")
+    def unavailable_audio_qc(_path: str):
+        raise RuntimeError("offline QC unavailable")
 
     monkeypatch.setattr(
-        service.reference_audio_store,
-        "analyze_content",
-        unavailable_analyzer,
+        "app.backend.music_director.service.analyze_audio_qc",
+        unavailable_audio_qc,
     )
 
     finished = asyncio.run(service.execute_generation_job(job.id))
@@ -698,6 +702,11 @@ def test_local_analysis_failure_keeps_verified_audio_and_provider_call_count(
     assert finished.take_id is not None
     take = next(item for item in project.takes if item.id == finished.take_id)
     assert (tmp_path / "audio" / take.relative_path).read_bytes() == mp3
-    assert take.deterministic_audio_analysis is None
-    assert take.quality_assessment is None
+    assert take.audio_qc is None
+    assert take.deterministic_audio_analysis is not None
+    assert take.quality_assessment is not None
+    reanalyzed = service.analyze_take_physical(project_id, take.id)
+    assert reanalyzed.audio_qc is None
+    assert reanalyzed.deterministic_audio_analysis is not None
+    assert reanalyzed.quality_assessment is not None
     assert calls == ["/v1/user/subscription", "/v1/music"]

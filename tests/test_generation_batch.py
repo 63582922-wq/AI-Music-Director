@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from app.backend.music_director.models import (
     GenerationBatchPreviewRequest,
     GenerationJob,
     GenerationTake,
+    ResumeGenerationBatchRequest,
     SelectGenerationBatchTakeRequest,
     SelectRunRequest,
     StartRunRequest,
@@ -24,6 +26,9 @@ from app.backend.music_director.service import (
     GenerationJobConflictError,
     GenerationPreflightError,
     MusicDirectorService,
+)
+from app.backend.music_director.generation_reconciliation import (
+    GenerationReconciliationError,
 )
 
 
@@ -110,6 +115,46 @@ def _authorized_two_route_batch(
         ConfirmGenerationBatchRequest(
             run_id=run_id,
             mode="compare_all_compatible",
+            rights_attested=True,
+            authorize=True,
+            expected_creative_contract_sha256=(
+                project.runs[-1].creative_contract_sha256
+            ),
+            expected_batch_preview_sha256=preview.batch_preview_sha256,
+        ),
+    )
+    return service, project_id, run_id, batch, jobs
+
+
+def _authorized_three_route_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[MusicDirectorService, str, str, GenerationBatch, list[GenerationJob]]:
+    service, project_id, run_id = _selected_instrumental_project(tmp_path)
+    _set_routes(service, monkeypatch, eleven=True, minimax=True, stable=True)
+    project = service.get_project(project_id)
+    preview = service.preview_generation_batch(
+        project_id,
+        GenerationBatchPreviewRequest(
+            run_id=run_id,
+            mode="selected_providers",
+            requested_adapters=[
+                "eleven_music",
+                "minimax_music",
+                "stable_audio",
+            ],
+        ),
+    )
+    batch, jobs = service.create_generation_batch(
+        project_id,
+        ConfirmGenerationBatchRequest(
+            run_id=run_id,
+            mode="selected_providers",
+            requested_adapters=[
+                "eleven_music",
+                "minimax_music",
+                "stable_audio",
+            ],
             rights_attested=True,
             authorize=True,
             expected_creative_contract_sha256=(
@@ -466,6 +511,341 @@ def test_batch_executor_stops_before_later_paid_route_on_unknown_submission(
         "UNKNOWN_SUBMISSION",
         "AWAITING_AUTHORIZATION",
     ]
+
+
+def _unknown_continuation_request(
+    batch: GenerationBatch,
+    unknown_jobs: list[GenerationJob],
+    pending_jobs: list[GenerationJob],
+) -> ResumeGenerationBatchRequest:
+    return ResumeGenerationBatchRequest(
+        expected_batch_preview_sha256=batch.batch_preview_sha256,
+        authorize=True,
+        continue_after_unknown=True,
+        acknowledged_unknown_job_ids=[job.id for job in unknown_jobs],
+        authorized_pending_job_ids=[job.id for job in pending_jobs],
+        expected_generation_requests=len(pending_jobs),
+        expected_max_paid_outputs=sum(
+            job.quote.max_paid_outputs or 1 for job in pending_jobs
+        ),
+    )
+
+
+def test_plain_batch_resume_still_rejects_unknown_and_preserves_every_job_field(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, project_id, _, batch, jobs = _authorized_two_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    unknown = _set_job_status(
+        service,
+        project_id,
+        jobs[0].id,
+        "UNKNOWN_SUBMISSION",
+    )
+    unknown_before = unknown.model_dump(mode="json")
+
+    with pytest.raises(GenerationReconciliationError) as caught:
+        service.validate_generation_batch_resume(
+            project_id,
+            batch.id,
+            expected_batch_preview_sha256=batch.batch_preview_sha256,
+        )
+    assert caught.value.code == "GENERATION_BATCH_UNKNOWN_SUBMISSION"
+
+    with pytest.raises(GenerationReconciliationError) as start_caught:
+        service.start_generation_batch_execution(project_id, batch.id)
+    assert start_caught.value.code == "GENERATION_BATCH_UNKNOWN_SUBMISSION"
+    with pytest.raises(GenerationReconciliationError) as claim_caught:
+        service.claim_generation_batch_job(project_id, batch.id, jobs[1].id)
+    assert claim_caught.value.code == "GENERATION_BATCH_UNKNOWN_SUBMISSION"
+    assert service.get_generation_job(jobs[0].id).model_dump(mode="json") == unknown_before
+    assert service.get_generation_job(jobs[1].id).status == "AWAITING_AUTHORIZATION"
+
+
+def test_exact_unknown_continuation_is_persisted_idempotently_and_only_runs_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, project_id, _, batch, jobs = _authorized_two_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    unknown = _set_job_status(
+        service,
+        project_id,
+        jobs[0].id,
+        "UNKNOWN_SUBMISSION",
+    )
+    unknown_before = unknown.model_dump(mode="json")
+    request = _unknown_continuation_request(batch, [jobs[0]], [jobs[1]])
+
+    first = service.authorize_generation_batch_continuation(
+        project_id,
+        batch.id,
+        request,
+    )
+    second = service.authorize_generation_batch_continuation(
+        project_id,
+        batch.id,
+        request,
+    )
+    assert second.id == first.id
+    assert first.batch_preview_sha256 == batch.batch_preview_sha256
+    assert first.acknowledged_unknown_job_ids == [jobs[0].id]
+    assert first.authorized_pending_job_ids == [jobs[1].id]
+    assert first.authorized_generation_requests == 1
+    assert first.authorized_max_paid_outputs == (jobs[1].quote.max_paid_outputs or 1)
+    persisted_batch = service.get_project(project_id).generation_batches[0]
+    assert len(persisted_batch.continuation_authorizations) == 1
+
+    running, should_start = service.start_generation_batch_execution(
+        project_id,
+        batch.id,
+        continuation_authorization_id=first.id,
+    )
+    assert should_start is True
+    repeated_running, repeated_should_start = service.start_generation_batch_execution(
+        project_id,
+        batch.id,
+        continuation_authorization_id=first.id,
+    )
+    assert repeated_should_start is False
+    assert repeated_running.id == running.id
+
+    execution_order: list[str] = []
+
+    async def deterministic_execution(job_id: str):
+        execution_order.append(job_id)
+        return _set_job_status(service, project_id, job_id, "VERIFIED")
+
+    monkeypatch.setattr(service, "execute_generation_job", deterministic_execution)
+    finished = asyncio.run(
+        service.execute_generation_batch(
+            project_id,
+            batch.id,
+            continuation_authorization_id=first.id,
+        )
+    )
+
+    assert finished.status == "PARTIAL"
+    assert execution_order == [jobs[1].id]
+    assert service.get_generation_job(jobs[0].id).model_dump(mode="json") == unknown_before
+    assert service.get_generation_job(jobs[1].id).status == "VERIFIED"
+
+
+def test_unknown_continuation_requires_exact_server_sets_counts_and_batch_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, project_id, _, batch, jobs = _authorized_two_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    _set_job_status(service, project_id, jobs[0].id, "UNKNOWN_SUBMISSION")
+    base = _unknown_continuation_request(batch, [jobs[0]], [jobs[1]])
+    invalid_requests = [
+        base.model_copy(
+            update={"acknowledged_unknown_job_ids": ["not-the-unknown-job"]}
+        ),
+        base.model_copy(
+            update={"authorized_pending_job_ids": ["not-the-pending-job"]}
+        ),
+        base.model_copy(update={"expected_max_paid_outputs": 15}),
+        base.model_copy(update={"expected_batch_preview_sha256": "f" * 64}),
+    ]
+
+    for request in invalid_requests:
+        with pytest.raises(GenerationJobConflictError):
+            service.authorize_generation_batch_continuation(
+                project_id,
+                batch.id,
+                request,
+            )
+
+    persisted = service.get_project(project_id)
+    persisted_batch = next(item for item in persisted.generation_batches if item.id == batch.id)
+    assert persisted_batch.continuation_authorizations == []
+    assert [job.status for job in persisted.generation_jobs] == [
+        "UNKNOWN_SUBMISSION",
+        "AWAITING_AUTHORIZATION",
+    ]
+
+
+def test_new_unknown_invalidates_old_allowlist_and_requires_a_new_exact_authorization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, project_id, _, batch, jobs = _authorized_three_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    _set_job_status(service, project_id, jobs[0].id, "UNKNOWN_SUBMISSION")
+    first_request = _unknown_continuation_request(
+        batch,
+        [jobs[0]],
+        [jobs[1], jobs[2]],
+    )
+    first_authorization = service.authorize_generation_batch_continuation(
+        project_id,
+        batch.id,
+        first_request,
+    )
+    execution_order: list[str] = []
+
+    async def second_becomes_unknown(job_id: str):
+        execution_order.append(job_id)
+        if job_id == jobs[1].id:
+            return _set_job_status(
+                service,
+                project_id,
+                job_id,
+                "UNKNOWN_SUBMISSION",
+            )
+        raise AssertionError("the old authorization must stop before the third job")
+
+    monkeypatch.setattr(service, "execute_generation_job", second_becomes_unknown)
+    stopped = asyncio.run(
+        service.execute_generation_batch(
+            project_id,
+            batch.id,
+            continuation_authorization_id=first_authorization.id,
+        )
+    )
+    assert stopped.status == "PARTIAL"
+    assert execution_order == [jobs[1].id]
+    assert service.get_generation_job(jobs[2].id).status == "AWAITING_AUTHORIZATION"
+
+    with pytest.raises(GenerationReconciliationError) as repeated:
+        service.authorize_generation_batch_continuation(
+            project_id,
+            batch.id,
+            first_request,
+        )
+    assert repeated.value.code == "GENERATION_BATCH_CONTINUATION_SCOPE_CHANGED"
+    asyncio.run(
+        service.execute_generation_batch(
+            project_id,
+            batch.id,
+            continuation_authorization_id=first_authorization.id,
+        )
+    )
+    assert execution_order == [jobs[1].id]
+
+    latest_jobs = {
+        job.id: job for job in service.get_project(project_id).generation_jobs
+    }
+    second_request = _unknown_continuation_request(
+        batch,
+        [latest_jobs[jobs[0].id], latest_jobs[jobs[1].id]],
+        [latest_jobs[jobs[2].id]],
+    )
+    second_authorization = service.authorize_generation_batch_continuation(
+        project_id,
+        batch.id,
+        second_request,
+    )
+    assert second_authorization.id != first_authorization.id
+
+    async def third_completes(job_id: str):
+        execution_order.append(job_id)
+        return _set_job_status(service, project_id, job_id, "VERIFIED")
+
+    monkeypatch.setattr(service, "execute_generation_job", third_completes)
+    asyncio.run(
+        service.execute_generation_batch(
+            project_id,
+            batch.id,
+            continuation_authorization_id=second_authorization.id,
+        )
+    )
+    assert execution_order == [jobs[1].id, jobs[2].id]
+    assert [
+        service.get_generation_job(job.id).status for job in jobs
+    ] == ["UNKNOWN_SUBMISSION", "UNKNOWN_SUBMISSION", "VERIFIED"]
+
+
+def test_concurrent_duplicate_unknown_confirmation_creates_one_authorization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, project_id, _, batch, jobs = _authorized_two_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    _set_job_status(service, project_id, jobs[0].id, "UNKNOWN_SUBMISSION")
+    request = _unknown_continuation_request(batch, [jobs[0]], [jobs[1]])
+
+    def authorize_once() -> str:
+        return service.authorize_generation_batch_continuation(
+            project_id,
+            batch.id,
+            request,
+        ).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        authorization_ids = list(pool.map(lambda _: authorize_once(), range(2)))
+
+    assert len(set(authorization_ids)) == 1
+    persisted_batch = service.get_project(project_id).generation_batches[0]
+    assert len(persisted_batch.continuation_authorizations) == 1
+
+
+def test_resume_endpoint_uses_separate_unknown_continuation_authorization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_service = main.service
+    service, project_id, _, batch, jobs = _authorized_two_route_batch(
+        tmp_path,
+        monkeypatch,
+    )
+    main.service = service
+    _set_job_status(service, project_id, jobs[0].id, "UNKNOWN_SUBMISSION")
+    request = _unknown_continuation_request(batch, [jobs[0]], [jobs[1]])
+    scheduled_authorizations: list[str | None] = []
+
+    def capture_schedule(
+        scheduled_project_id: str,
+        scheduled_batch_id: str,
+        *,
+        continuation_authorization_id: str | None = None,
+    ) -> GenerationBatch:
+        assert scheduled_project_id == project_id
+        assert scheduled_batch_id == batch.id
+        scheduled_authorizations.append(continuation_authorization_id)
+        return service.refresh_generation_batch_status(project_id, batch.id)
+
+    monkeypatch.setattr(main, "_schedule_generation_batch", capture_schedule)
+    try:
+        with TestClient(main.app) as client:
+            ordinary = client.post(
+                f"/api/projects/{project_id}/generation/batches/{batch.id}/resume",
+                json={
+                    "expected_batch_preview_sha256": batch.batch_preview_sha256,
+                    "authorize": True,
+                },
+            )
+            assert ordinary.status_code == 409
+            assert ordinary.json()["detail"]["code"] == (
+                "GENERATION_BATCH_UNKNOWN_SUBMISSION"
+            )
+
+            explicit = client.post(
+                f"/api/projects/{project_id}/generation/batches/{batch.id}/resume",
+                json=request.model_dump(mode="json"),
+            )
+            assert explicit.status_code == 202
+
+        persisted_batch = service.get_project(project_id).generation_batches[0]
+        assert len(persisted_batch.continuation_authorizations) == 1
+        assert scheduled_authorizations == [
+            persisted_batch.continuation_authorizations[0].id
+        ]
+    finally:
+        main.service = original_service
 
 
 def test_batch_claim_uses_frozen_authorization_time_not_worker_start_time(

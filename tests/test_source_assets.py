@@ -116,7 +116,7 @@ def test_text_source_is_persisted_snapshotted_and_used_by_baseline(tmp_path: Pat
             assert asset["sha256"]
 
             persisted = client.get(f"/api/projects/{project['id']}").json()
-            assert persisted["schema_version"] == 14
+            assert persisted["schema_version"] == 17
             assert persisted["revision"] == 2
             assert persisted["source_assets"][0]["id"] == asset["id"]
 

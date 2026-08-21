@@ -14,6 +14,11 @@ components that a deterministic router may add to its capability score:
     and deterministic post-submission failures in the same task bucket.
     Pending/unknown/pre-submission failures do not become negative evidence.
 
+``L``
+    A small, separate sung-lyrics fidelity posterior for vocal tasks.  It uses
+    only checksum-bound ``MATCHED``/``DEVIATED`` reports; unavailable evidence
+    is never guessed and physical delivery remains independent.
+
 The persisted schema currently has no explicit ``evaluation_kind`` field.
 ``adapt_project_route_evidence`` therefore accepts an explicit per-Take kind
 override and otherwise classifies conservatively.  This keeps the scoring
@@ -186,6 +191,17 @@ class GenerationJobEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class LyricsFidelityEvidence:
+    evidence_id: str
+    take_id: str
+    adapter: str
+    model_id: str | None
+    task_bucket: RouteTaskBucket
+    status: Literal["MATCHED", "DEVIATED", "UNAVAILABLE"]
+    contract_bound: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SupersededCompilerFailureRule:
     """Exclude one fixed compiler defect without erasing unrelated failures."""
 
@@ -253,7 +269,7 @@ class EvidenceExclusion:
 
 @dataclass(frozen=True, slots=True)
 class RouteEvidenceComponent:
-    name: Literal["Q", "R"]
+    name: Literal["Q", "R", "L"]
     score: float
     formula: str
     reason: str
@@ -267,12 +283,19 @@ class CandidateRouteEvidenceScore:
     adapter: str
     quality: RouteEvidenceComponent
     reliability: RouteEvidenceComponent
+    lyrics_fidelity: RouteEvidenceComponent
     total_delta: float
-    version: Literal["generation-route-evidence-v1"] = "generation-route-evidence-v1"
+    version: Literal["generation-route-evidence-v2"] = "generation-route-evidence-v2"
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(self.quality.evidence_ids + self.reliability.evidence_ids))
+        return tuple(
+            dict.fromkeys(
+                self.quality.evidence_ids
+                + self.reliability.evidence_ids
+                + self.lyrics_fidelity.evidence_ids
+            )
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible audit payload for future route decisions."""
@@ -286,6 +309,7 @@ class CandidateRouteEvidenceScore:
 class RouteEvidenceCorpus:
     evaluations: tuple[TakeEvaluationEvidence, ...]
     jobs: tuple[GenerationJobEvidence, ...]
+    lyrics: tuple[LyricsFidelityEvidence, ...] = ()
 
 
 def normalized_take_quality(score: int, favorite: bool) -> float:
@@ -349,8 +373,9 @@ def score_candidate_route(
     context: RouteTaskContext,
     evaluations: Iterable[TakeEvaluationEvidence],
     jobs: Iterable[GenerationJobEvidence],
+    lyrics: Iterable[LyricsFidelityEvidence] = (),
 ) -> CandidateRouteEvidenceScore:
-    """Calculate bounded Q/R deltas for one provider candidate."""
+    """Calculate bounded Q/R/L deltas for one provider candidate."""
 
     q_contributions: list[EvidenceContribution] = []
     q_exclusions: list[EvidenceExclusion] = []
@@ -513,11 +538,99 @@ def score_candidate_route(
         exclusions=tuple(r_exclusions),
     )
 
+    l_contributions: list[EvidenceContribution] = []
+    l_exclusions: list[EvidenceExclusion] = []
+    matched_lyrics = 0
+    deviated_lyrics = 0
+    for evidence in lyrics:
+        if evidence.adapter != adapter:
+            continue
+        if (
+            model_id is not None
+            and evidence.model_id is not None
+            and evidence.model_id != model_id
+        ):
+            l_exclusions.append(
+                EvidenceExclusion(
+                    evidence_id=evidence.evidence_id,
+                    code="DIFFERENT_MODEL",
+                    reason="lyrics evidence belongs to another provider model",
+                )
+            )
+            continue
+        if evidence.task_bucket != context.task_bucket:
+            l_exclusions.append(
+                EvidenceExclusion(
+                    evidence_id=evidence.evidence_id,
+                    code="DIFFERENT_TASK_BUCKET",
+                    reason="lyrics evidence belongs to another task bucket",
+                )
+            )
+            continue
+        if not evidence.contract_bound:
+            l_exclusions.append(
+                EvidenceExclusion(
+                    evidence_id=evidence.evidence_id,
+                    code="LYRICS_CONTRACT_MISMATCH",
+                    reason="lyrics evidence checksum does not match its frozen generation job",
+                )
+            )
+            continue
+        if evidence.status == "UNAVAILABLE":
+            l_exclusions.append(
+                EvidenceExclusion(
+                    evidence_id=evidence.evidence_id,
+                    code="LYRICS_EVIDENCE_UNAVAILABLE",
+                    reason="unavailable timestamp evidence is not guessed",
+                )
+            )
+            continue
+        value = 1.0 if evidence.status == "MATCHED" else -1.0
+        if evidence.status == "MATCHED":
+            matched_lyrics += 1
+        else:
+            deviated_lyrics += 1
+        l_contributions.append(
+            EvidenceContribution(
+                evidence_id=evidence.evidence_id,
+                relationship="same_model_and_task_bucket",
+                weight=1.0,
+                normalized_value=value,
+                weighted_value=value,
+                reason=(
+                    "provider timestamped lyrics matched the frozen lyric contract"
+                    if value > 0
+                    else "provider timestamped lyrics deviated from the frozen lyric contract"
+                ),
+            )
+        )
+
+    lyrics_success_posterior = (matched_lyrics + 2.0) / (
+        matched_lyrics + deviated_lyrics + 4.0
+    )
+    l_score = _clamp(6.0 * (lyrics_success_posterior - 0.5), -3.0, 3.0)
+    lyrics_fidelity = RouteEvidenceComponent(
+        name="L",
+        score=l_score,
+        formula=(
+            "clamp(6 * ((matched + 2) / "
+            "(matched + deviated + 4) - 0.5), -3, 3)"
+        ),
+        reason=(
+            f"same-model same-bucket lyric evidence: {matched_lyrics} matched, "
+            f"{deviated_lyrics} deviated, beta prior 2/2"
+        ),
+        evidence_ids=tuple(item.evidence_id for item in l_contributions),
+        contributions=tuple(l_contributions),
+        exclusions=tuple(l_exclusions),
+    )
+
     return CandidateRouteEvidenceScore(
         adapter=adapter,
         quality=quality,
         reliability=reliability,
-        total_delta=q_score + r_score,
+        lyrics_fidelity=lyrics_fidelity,
+        total_delta=q_score + r_score + l_score,
     )
 
 
@@ -537,6 +650,7 @@ def score_candidate_routes(
             context=context,
             evaluations=corpus.evaluations,
             jobs=corpus.jobs,
+            lyrics=corpus.lyrics,
         )
         for adapter in adapters
     }
@@ -569,14 +683,47 @@ def adapt_project_route_evidence(
     overrides = dict(evaluation_kind_by_take_id or {})
     evaluations: list[TakeEvaluationEvidence] = []
     jobs: list[GenerationJobEvidence] = []
+    lyrics: list[LyricsFidelityEvidence] = []
 
     for project in projects:
         project_jobs = {job.id: job for job in getattr(project, "generation_jobs", ())}
         for take in getattr(project, "takes", ()):
+            linked_job = project_jobs.get(getattr(take, "generation_job_id", None))
+            fidelity = getattr(take, "lyrics_fidelity", None)
+            if fidelity is not None:
+                adapter = getattr(take, "adapter", None) or getattr(
+                    linked_job, "adapter", ""
+                )
+                try:
+                    fidelity_context = _context_for_run(
+                        project,
+                        _run_by_id(project, take.run_id),
+                    )
+                except ValueError:
+                    fidelity_context = _fallback_context(project, take.run_id)
+                lyrics.append(
+                    LyricsFidelityEvidence(
+                        evidence_id=f"lyrics-fidelity:{take.id}",
+                        take_id=take.id,
+                        adapter=adapter,
+                        model_id=(
+                            getattr(take, "model_id", None)
+                            or getattr(linked_job, "model_id", None)
+                        ),
+                        task_bucket=fidelity_context.task_bucket,
+                        status=fidelity.status,
+                        contract_bound=bool(
+                            linked_job is not None
+                            and getattr(linked_job, "lyrics_sha256", None)
+                            == fidelity.requested_lyrics_sha256
+                            and getattr(take, "provider_job_id", None)
+                            == fidelity.provider_audio_id
+                        ),
+                    )
+                )
             evaluation = getattr(take, "evaluation", None)
             if evaluation is None:
                 continue
-            linked_job = project_jobs.get(getattr(take, "generation_job_id", None))
             adapter = getattr(take, "adapter", None) or getattr(linked_job, "adapter", "")
             evidence_id = f"take-evaluation:{take.id}"
             kind = _evaluation_kind(
@@ -644,7 +791,11 @@ def adapt_project_route_evidence(
                 )
             )
 
-    return RouteEvidenceCorpus(evaluations=tuple(evaluations), jobs=tuple(jobs))
+    return RouteEvidenceCorpus(
+        evaluations=tuple(evaluations),
+        jobs=tuple(jobs),
+        lyrics=tuple(lyrics),
+    )
 
 
 def _evaluation_kind(
@@ -717,6 +868,7 @@ __all__ = [
     "EvaluationKind",
     "GenerationAdapter",
     "GenerationJobEvidence",
+    "LyricsFidelityEvidence",
     "JobOutcome",
     "RouteEvidenceComponent",
     "RouteEvidenceCorpus",

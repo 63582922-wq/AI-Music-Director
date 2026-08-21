@@ -71,6 +71,11 @@ from .sunoapi_adapter import (
     SunoApiError,
 )
 from .music_model_passports import music_model_passport_registry
+from .lyrics_translation import (
+    LyricsTranslationContractError,
+    LyricsTranslationError,
+    LyricsTranslationUnavailableError,
+)
 from .observability import configure_observability, emit_event, normalize_request_id
 from .models import (
     AssessTakeRequest,
@@ -108,6 +113,7 @@ from .models import (
     GenerationBatchPreviewRequest,
     GenerationProjectionRequest,
     GenerationTake,
+    LyricTranslationArtifact,
     HealthResponse,
     MediaHealthReport,
     DeletePreview,
@@ -128,6 +134,7 @@ from .models import (
     SelectGenerationBatchTakeRequest,
     RetryGenerationVerificationRequest,
     RevalidateQuarantinedAudioRequest,
+    ReleasePackageRequest,
     ResumeGenerationBatchRequest,
     StartRunRequest,
     TakeAcceptanceAssessment,
@@ -137,6 +144,7 @@ from .models import (
     UpdateCreativeSourceRequest,
     UpdatePersonalTasteSignalRequest,
 )
+from .voice_profiles import VoiceProfile
 from .repository import (
     InvalidProjectIdError,
     JsonProjectRepository,
@@ -169,6 +177,7 @@ from .service import (
     SourceAnalysisConflictError,
     TakeNotFoundError,
 )
+from .release_package import ReleasePackageError
 from .source_assets import (
     DuplicateSourceAssetError,
     MAX_SOURCE_BYTES,
@@ -341,9 +350,10 @@ async def lifespan(_: FastAPI):
     emit_event("service.started", operation="lifespan")
     try:
         service.recover_interrupted_runs()
+        service.set_repository_integrity_status("READY")
     except RepositoryDataError:
         # Health must remain available to report the corrupt repository.
-        pass
+        service.set_repository_integrity_status("FAILED")
     try:
         yield
     finally:
@@ -404,71 +414,83 @@ async def record_request_lifecycle(request: Request, call_next):
     )
     return response
 
+
+@app.get("/api/voice-profiles", response_model=list[VoiceProfile])
+def list_voice_profiles() -> list[VoiceProfile]:
+    return service.list_voice_profiles()
+
+
+@app.post("/api/voice-profiles/mureka", response_model=VoiceProfile, status_code=status.HTTP_201_CREATED)
+async def create_mureka_voice_profile(
+    name: str = Form(..., min_length=1, max_length=120),
+    rights_confirmed: bool = Form(...),
+    file: UploadFile = File(...),
+) -> VoiceProfile:
+    content = await file.read(10 * 1024 * 1024 + 1)
+    try:
+        return await service.create_mureka_voice_profile(
+            name=name,
+            sample_filename=file.filename or "voice-sample.mp3",
+            sample_bytes=content,
+            rights_confirmed=rights_confirmed,
+        )
+    except MurekaMusicError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "reason": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/voice-profiles/{profile_id}", response_model=VoiceProfile)
+def revoke_voice_profile(profile_id: str) -> VoiceProfile:
+    try:
+        return service.revoke_voice_profile(profile_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="声音不存在") from exc
+
 @app.get("/health", response_model=HealthResponse)
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> HealthResponse:
-    repository_status = "READY"
-    media_status = "READY"
+    repository_status = service.repository_integrity_status()
+    media_status = service.registered_media_health_status()
     overall_status = "READY"
     try:
-        service.list_projects()
-        media_report = service.media_health(verify_checksum=False)
-        media_status = media_report.status
-        if media_report.status == "DEGRADED":
-            overall_status = "DEGRADED"
+        service.assert_repository_storage_ready()
     except RepositoryDataError:
         repository_status = "FAILED"
         media_status = "UNKNOWN"
         overall_status = "DEGRADED"
+    if repository_status == "FAILED":
+        overall_status = "DEGRADED"
+    if media_status == "DEGRADED":
+        overall_status = "DEGRADED"
     active_engine = service.agent_engines.get(AGENT_PROVIDER, service.creative_agent_engine)
-    routed_music_ready = any(
-        adapter.credentials_available()
-        for adapter in (
-            service.eleven_music_adapter,
-            service.minimax_music_adapter,
-            service.mureka_music_adapter,
-            service.stable_audio_adapter,
-            service.sunoapi_adapter,
-        )
-    )
     return HealthResponse(
         status=overall_status,
         components={
             "domain": "READY",
             "repository": repository_status,
             "registered_media": media_status,
+            "registered_media_freshness": (
+                "NOT_CHECKED"
+                if media_status in {"NOT_CHECKED", "UNKNOWN"}
+                else "LAST_EXPLICIT_AUDIT"
+            ),
             "heuristic": "READY",
             "agent_provider": active_engine.engine_name.upper(),
-            "agent_runtime": _public_agent_runtime(active_engine.availability()),
-            "credential": (
-                "AVAILABLE" if active_engine.credentials_available() else "MISSING"
-            ),
-            "generation_adapter": f"ELEVEN_MUSIC_{_eleven_status().runtime_status}",
-            "minimax_generation_adapter": (
-                f"MINIMAX_MUSIC_{_minimax_status().runtime_status}"
-            ),
-            "mureka_generation_adapter": (
-                f"MUREKA_MUSIC_{_mureka_status().runtime_status}"
-            ),
-            "stable_audio_adapter": (
-                f"STABLE_AUDIO_{_stable_audio_status().runtime_status}"
-            ),
-            "sunoapi_org_adapter": (
-                f"SUNOAPI_ORG_{_sunoapi_status().runtime_status}"
-            ),
-            "music_provider_routing": (
-                "AUTO_ROUTE_READY" if routed_music_ready else "NO_CONFIGURED_MUSIC_PROVIDER"
-            ),
-            "minimax_m3_primary": (
-                "CONFIGURED_UNVERIFIED"
-                if service.minimax_m3_engine.credentials_available()
-                else "CREDENTIAL_MISSING"
-            ),
-            "deepseek_fallback": (
-                "CONFIGURED_UNVERIFIED"
-                if service.deepseek_engine.credentials_available()
-                else "CREDENTIAL_MISSING"
-            ),
+            # Health is a liveness/readiness endpoint.  Credential and account
+            # details belong to /api/providers, which is user-triggered and may
+            # consult local secure storage.  Keeping those reads out of health
+            # prevents platform probes and old browser tabs from blocking work.
+            "agent_runtime": "CHECK_PROVIDER_SETTINGS",
+            "credential": "CHECK_PROVIDER_SETTINGS",
+            "generation_adapter": "ELEVEN_MUSIC_REGISTERED",
+            "minimax_generation_adapter": "MINIMAX_MUSIC_REGISTERED",
+            "mureka_generation_adapter": "MUREKA_MUSIC_REGISTERED",
+            "stable_audio_adapter": "STABLE_AUDIO_REGISTERED",
+            "sunoapi_org_adapter": "SUNOAPI_ORG_REGISTERED",
+            "music_provider_routing": "CHECK_PROVIDER_SETTINGS",
+            "minimax_m3_primary": "CHECK_PROVIDER_SETTINGS",
+            "deepseek_fallback": "CHECK_PROVIDER_SETTINGS",
         },
     )
 
@@ -478,8 +500,11 @@ def media_health(
     verify_checksum: bool = Query(default=True),
 ) -> MediaHealthReport:
     try:
-        return service.media_health(verify_checksum=verify_checksum)
+        report = service.media_health(verify_checksum=verify_checksum)
+        service.set_repository_integrity_status("READY")
+        return report
     except RepositoryDataError as exc:
+        service.set_repository_integrity_status("FAILED")
         raise HTTPException(status_code=500, detail="Local project data failed validation") from exc
 
 
@@ -493,6 +518,7 @@ def project_media_health(
     except (InvalidProjectIdError, ProjectNotFoundError) as exc:
         _raise_project_lookup(exc)
     except RepositoryDataError as exc:
+        service.set_repository_integrity_status("FAILED")
         raise HTTPException(status_code=500, detail="Local project data failed validation") from exc
 
 
@@ -757,7 +783,7 @@ def _sunoapi_status() -> ProviderStatus:
         provider="sunoapi_org",
         configured=configured,
         runtime_status=runtime_status,
-        model="Agent-selected V4–V5.5",
+        model="V5.5（新任务）",
         base_url=adapter.base_url,
         storage=CREDENTIAL_STORAGE,
         last_verified_at=verification.verified_at if verification else None,
@@ -1673,6 +1699,38 @@ def list_runs(project_id: str) -> list[DirectionRun]:
         _raise_project_lookup(exc)
 
 
+@app.post(
+    "/api/projects/{project_id}/runs/{run_id}/lyrics-translation",
+    response_model=LyricTranslationArtifact,
+)
+async def create_lyrics_translation(
+    project_id: str,
+    run_id: str,
+) -> LyricTranslationArtifact:
+    try:
+        return await service.create_lyrics_translation(project_id, run_id)
+    except (InvalidProjectIdError, ProjectNotFoundError) as exc:
+        _raise_project_lookup(exc)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="没有找到这个方案版本。") from exc
+    except (LyricsTranslationContractError, InvalidRunStateError) as exc:
+        code = getattr(exc, "code", "LYRICS_TRANSLATION_NOT_READY")
+        raise HTTPException(
+            status_code=409,
+            detail={"code": code, "reason": str(exc)},
+        ) from exc
+    except LyricsTranslationUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": exc.code, "reason": str(exc)},
+        ) from exc
+    except LyricsTranslationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": exc.code, "reason": str(exc)},
+        ) from exc
+
+
 @app.get("/api/runs/{run_id}", response_model=DirectionRun)
 def get_run(run_id: str) -> DirectionRun:
     try:
@@ -1861,6 +1919,7 @@ def preview_generation_batch(
 async def _execute_generation_batch(
     project_id: str,
     batch_id: str,
+    continuation_authorization_id: str | None = None,
 ) -> None:
     emit_event(
         "generation_batch.started",
@@ -1869,7 +1928,11 @@ async def _execute_generation_batch(
         operation="generation.execute",
     )
     try:
-        await service.execute_generation_batch(project_id, batch_id)
+        await service.execute_generation_batch(
+            project_id,
+            batch_id,
+            continuation_authorization_id=continuation_authorization_id,
+        )
     except GenerationProviderUnavailableError:
         emit_event(
             "generation_batch.paused",
@@ -1888,7 +1951,11 @@ async def _execute_generation_batch(
                 "检查连接后，可以从这里继续。"
             ),
         )
-    except (GenerationJobConflictError, GenerationPreflightError):
+    except (
+        GenerationJobConflictError,
+        GenerationPreflightError,
+        GenerationReconciliationError,
+    ):
         emit_event(
             "generation_batch.paused",
             level=logging.WARNING,
@@ -1948,17 +2015,29 @@ async def _execute_generation_batch(
             )
 
 
-def _schedule_generation_batch(project_id: str, batch_id: str) -> GenerationBatch:
+def _schedule_generation_batch(
+    project_id: str,
+    batch_id: str,
+    *,
+    continuation_authorization_id: str | None = None,
+) -> GenerationBatch:
     current = _generation_batch_tasks.get(batch_id)
     if current is not None and not current.done():
         return service.refresh_generation_batch_status(project_id, batch_id)
     batch, should_start = service.start_generation_batch_execution(
         project_id,
         batch_id,
+        continuation_authorization_id=continuation_authorization_id,
     )
     if not should_start:
         return batch
-    task = asyncio.create_task(_execute_generation_batch(project_id, batch_id))
+    task = asyncio.create_task(
+        _execute_generation_batch(
+            project_id,
+            batch_id,
+            continuation_authorization_id,
+        )
+    )
     _generation_batch_tasks[batch_id] = task
     return batch
 
@@ -2022,6 +2101,17 @@ async def resume_generation_batch(
     if not request.authorize:
         raise HTTPException(status_code=422, detail="请确认继续完成剩余生成任务")
     try:
+        if request.continue_after_unknown:
+            authorization = service.authorize_generation_batch_continuation(
+                project_id,
+                batch_id,
+                request,
+            )
+            return _schedule_generation_batch(
+                project_id,
+                batch_id,
+                continuation_authorization_id=authorization.id,
+            )
         batch = service.validate_generation_batch_resume(
             project_id,
             batch_id,
@@ -2197,6 +2287,21 @@ async def recover_generation_provider_result(job_id: str) -> GenerationJob:
             status_code=503,
             detail={"code": exc.code, "reason": str(exc)},
         ) from exc
+
+
+@app.post(
+    "/api/generation-jobs/{job_id}/verify-lyrics",
+    response_model=list[GenerationTake],
+)
+async def verify_generation_job_lyrics(job_id: str) -> list[GenerationTake]:
+    """Read lyric evidence for an existing Suno task; never generate music."""
+
+    try:
+        return await service.verify_sunoapi_job_lyrics(job_id)
+    except GenerationJobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Generation job not found") from exc
+    except GenerationJobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post(
@@ -2580,6 +2685,39 @@ def play_take_audio(
         status_code=status.HTTP_206_PARTIAL_CONTENT,
         media_type=media_type,
         headers=headers,
+    )
+
+
+@app.post("/api/projects/{project_id}/takes/{take_id}/release-package")
+def download_release_package(
+    project_id: str,
+    take_id: str,
+    request: ReleasePackageRequest,
+) -> Response:
+    """Create a local release-evidence ZIP; it never contacts a Provider."""
+
+    try:
+        artifact = service.build_release_package(project_id, take_id, request)
+    except TakeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Take not found") from exc
+    except (InvalidProjectIdError, ProjectNotFoundError) as exc:
+        _raise_project_lookup(exc)
+    except (GenerationJobConflictError, ReleasePackageError, AudioEvidenceContractError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AudioAssetUnavailableError as exc:
+        raise HTTPException(status_code=409, detail="Registered audio asset is unavailable") from exc
+
+    return Response(
+        content=artifact.content,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": _audio_content_disposition(
+                artifact.filename,
+                download=True,
+            ),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

@@ -12,6 +12,13 @@ const confidenceLabel: Record<PersonalTasteSignal["confidence"], string> = {
   USER_CONFIRMED: "你已确认",
 };
 
+function friendlyBrainError(caught: unknown) {
+  const raw = explainError(caught).trim();
+  if (/[\u3400-\u9fff]/.test(raw) && !/\b[A-Z][A-Z0-9_]{5,}\b|Traceback|stack trace|\/api\//.test(raw)) return raw;
+  if (/Failed to fetch|NetworkError|network|timeout/i.test(raw)) return "无法读取声音偏好。请检查网络后重试。";
+  return "声音偏好没有更新。原来的记录仍然保留，请重试。";
+}
+
 export default function PersonalBrainPage() {
   const [profile, setProfile] = useState<PersonalTasteProfile | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -22,7 +29,7 @@ export default function PersonalBrainPage() {
     setProfile(await api<PersonalTasteProfile>("/brain/profile"));
   }
 
-  useEffect(() => { load().catch((caught) => setError(explainError(caught))); }, []);
+  useEffect(() => { load().catch((caught) => setError(friendlyBrainError(caught))); }, []);
 
   async function setSignal(signal: PersonalTasteSignal, enabled: boolean) {
     setPending(signal.id); setError(null); setNotice(null);
@@ -37,7 +44,7 @@ export default function PersonalBrainPage() {
       setProfile(updated);
       setNotice(enabled ? "已带入今后的新方案；当前作品的明确要求仍然优先。" : "已停用；原来的试听评价没有被删除。");
     } catch (caught) {
-      setError(explainError(caught));
+      setError(friendlyBrainError(caught));
     } finally {
       setPending(null);
     }
@@ -57,7 +64,7 @@ export default function PersonalBrainPage() {
         <div>
           <span className="eyebrow">从你的真实试听中学习</span>
           <h1>我正在理解，<br /><em>什么更像你。</em></h1>
-          <p>只看你亲自保存的评分、理由和版本选择。这里的认识会帮助 Agent 写下一版方案，但永远只是可修改的建议。</p>
+          <p>这里只使用你主动保存的评分、理由和版本选择。Agent 会参考这些偏好，但你当前写下的要求始终优先。</p>
         </div>
         {profile && <dl className="brain-summary">
           <div><dt>正在使用</dt><dd>{profile.active_signal_count}</dd><small>条可关闭的偏好</small></div>
@@ -73,7 +80,7 @@ export default function PersonalBrainPage() {
           <div><h2>还没有足够的试听记录</h2><p>试听作品后写下一句真实感受。一次评价只会成为观察，多个不同作品反复出现时，才会形成暂定偏好。</p></div>
         </div>
       ) : profile && <section className="brain-signals" aria-label="声音偏好">
-        <div className="brain-section-heading"><div><span className="eyebrow">Agent 当前会怎样参考你</span><h2>每一条都有证据，也都能被你推翻。</h2></div><p><Eye size={17} /> 单个作品只算观察；重复出现在不同作品里，才会自动带入新方案。</p></div>
+        <div className="brain-section-heading"><div><span className="eyebrow">Agent 会参考哪些偏好</span><h2>每一条都能查看来源，也能关闭。</h2></div><p><Eye size={17} /> 单个作品只算一次观察；同一偏好出现在多个作品里，才会自动用于新方案。</p></div>
         <div className="brain-signal-list">
           {profile.signals.map((signal, index) => (
             <article className="brain-signal" data-status={signal.status} key={signal.id}>
@@ -91,7 +98,7 @@ export default function PersonalBrainPage() {
           ))}
         </div>
       </section>}
-      {profile && <footer className="brain-boundary"><strong>这套记忆不会做什么</strong><p>{profile.boundary} 当前系统没有用文字评分冒充“听懂了音乐”，你的本次明确要求始终优先。</p></footer>}
+      {profile && <footer className="brain-boundary"><strong>使用范围</strong><p>这里只学习你对真实生成歌曲的评分和版本选择。系统测试、文件检查和 Agent 的文字自评不会影响声音偏好。所有偏好都能关闭，你当前写下的要求始终优先。</p></footer>}
     </main>
   );
 }

@@ -190,7 +190,7 @@ def test_real_source_api_persists_minimax_evidence_before_deepseek_text_use(
             assert "未来城市" in snapshot["semantic_analysis"]["content"]
 
             latest = client.get(f"/api/projects/{project['id']}").json()
-            assert latest["schema_version"] == 14
+            assert latest["schema_version"] == 17
             assert latest["revision"] == 3
     finally:
         main.service = original_service

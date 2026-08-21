@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from .duration_policy import build_generation_duration_plan
 from .lyrics_contract import parse_lyrics_seed
+from .style_cues import resolve_style_cue
 from .models import (
     AgentTraceStep,
     ArrangementSection,
@@ -30,7 +31,7 @@ from .work_order import build_task_graph, build_work_order, planned_stage_names,
 
 
 ENGINE_NAME = "transparent-heuristic-baseline"
-ENGINE_VERSION = "heuristic-v2"
+ENGINE_VERSION = "heuristic-v3-style-anchors"
 
 
 SIGNALS: dict[str, tuple[str, ...]] = {
@@ -140,7 +141,13 @@ class HeuristicMusicEngine:
 
     @staticmethod
     def uses_vocals(request: CreateProjectRequest) -> bool:
-        return request.creation_mode == "vocal_song" or request.vocals == "vocal"
+        return bool(
+            request.creation_mode == "vocal_song"
+            or request.vocals == "vocal"
+            or request.lyrics_seed
+            or request.vocal_direction
+            or request.vocal_preference != "agent_decides"
+        )
 
     @classmethod
     def vocal_status(cls, request: CreateProjectRequest) -> str:
@@ -311,6 +318,31 @@ class HeuristicMusicEngine:
         if "ancient" in signals and ("future" in signals or "urban" in signals):
             genre += " with ritual-acoustic tension"
 
+        # A selected style cue is user-owned input, not decoration.  Preserve
+        # the mode-derived baseline while making every new heuristic decision
+        # observably depend on the canonical cue (or a bounded custom label).
+        style_anchors: list[tuple[str, str, str]] = []
+        for raw_label in request.style_tags:
+            cue = resolve_style_cue(raw_label)
+            label = cue.label if cue is not None else " ".join(raw_label.split())[:80]
+            if not label or any(existing[0] == label for existing in style_anchors):
+                continue
+            listening_goal = (
+                cue.listening_goal
+                if cue is not None
+                else f"把开放线索“{label}”解释为可听的节奏、和声、音色与动态决策"
+            )
+            primary_mechanism = (
+                cue.musical_mechanisms[0]
+                if cue is not None
+                else "在主要动机、质感或段落转折中保留一个可识别的落点"
+            )
+            style_anchors.append((label, listening_goal, primary_mechanism))
+        if style_anchors:
+            genre += " / User style anchors: " + " + ".join(
+                label for label, _goal, _mechanism in style_anchors
+            )
+
         bpm = round(50 + emotion.energy * 34)
         if "urgent" in signals:
             bpm += 18
@@ -338,6 +370,10 @@ class HeuristicMusicEngine:
             instruments.extend(["low frame drum", "breathy ritual texture"])
         if "hope" in signals:
             instruments.append("single warm harmonic voice")
+        texture.extend(
+            f"用户风格锚点“{label}”：{goal}；{mechanism}"
+            for label, goal, mechanism in style_anchors
+        )
 
         dynamic_arc = {
             "vocal_song": "建立语气 → 主歌靠近 → 副歌钩子打开 → 桥段换义 → 收束",
@@ -346,6 +382,10 @@ class HeuristicMusicEngine:
             "remix_arrangement": "识别原核 → 重构节奏/和声 → 对照释放 → 回看原核",
             "experimental_sound": "材料显影 → 断裂 → 密度峰值 → 残留",
         }.get(request.creation_mode, "建立材料 → 展开关系 → 形成对照 → 回落或完成")
+        if style_anchors:
+            dynamic_arc += "；以用户风格锚点“" + " + ".join(
+                label for label, _goal, _mechanism in style_anchors
+            ) + "”调整推进与释放"
         mix_perspective = {
             "required": "主唱保持语义清晰，伴奏围绕人声留出频谱与动态空间",
             "forbidden": "近景保留触感，中景承担音乐关系，远景只在必要转折打开",
@@ -606,7 +646,9 @@ class HeuristicMusicEngine:
         dna: MusicDNA,
         arrangement: list[ArrangementSection],
     ) -> SongPlan:
-        use_english = any(token in request.lyrics_language.lower() for token in ("english", "英文", "英语"))
+        language_choice = request.lyrics_language.strip()
+        use_english = any(token in language_choice.lower() for token in ("english", "英文", "英语"))
+        use_bilingual = language_choice == "中英文"
         anchor = brief.keywords[0]
         lyric_strategy = self._lyric_expression_strategy(request, emotion, dna, arrangement)
         parsed_seed = (
@@ -692,6 +734,15 @@ class HeuristicMusicEngine:
                             vocal_delivery="主唱清晰，最后一句撤去大部分伴奏",
                         ),
                     ]
+        elif use_bilingual:
+            hook = f"我还在等你 / I still wait for the sign"
+            lyrics_origin = "agent_original"
+            sections = [
+                LyricSection(name="Verse", purpose="用中文建立具体处境", lyrics=["下班的地铁又停在原地", "我把没说完的话折进衣袋", "窗外的雨擦过旧招牌", "今晚只剩脚步替我回答"], vocal_delivery="近距离、自然中文咬字，句尾留呼吸"),
+                LyricSection(name="Chorus", purpose="用双语短句回收核心 Hook", lyrics=[hook, "不是告别 / not a perfect goodbye", hook, "让我知道你也听见", "I still hear the sign"], vocal_delivery="副歌打开音区；中英文切换清晰而不抢拍"),
+                LyricSection(name="Bridge", purpose="用英文短段改变视角后回归", lyrics=["Maybe distance changes shape", "But it cannot erase the trace", "我不再追问答案", "只把灯留给归来"], vocal_delivery="先接近独白，再恢复旋律"),
+                LyricSection(name="Final Chorus", purpose="双语 Hook 带着新的含义回归", lyrics=[hook, "我会向前 / I will carry on", hook, "仍然听见那束光"], vocal_delivery="主唱清晰，最后一句收束配器"),
+            ]
         elif use_english:
             hook = f"I can still find a signal inside the {anchor}"
             lyrics_origin = "agent_original"
@@ -757,7 +808,7 @@ class HeuristicMusicEngine:
             ]
         return SongPlan(
             working_title=request.title,
-            language="English" if use_english else "中文",
+            language="中英文" if use_bilingual else "English" if use_english else "中文",
             lyrics_origin=lyrics_origin,
             perspective="第一人称；向一个未确认是否存在的对象说话",
             core_hook=hook,
@@ -784,12 +835,40 @@ class HeuristicMusicEngine:
         delivery = "克制、近讲近唱，副歌增加支撑但不转为高声嘶吼"
         if "urgent" in signals:
             delivery = "主歌保持紧促咬字，副歌拉长元音形成对照，不以持续高音替代张力"
+        role, character, vocal_range, harmony = {
+            "male_lead": (
+                "原创男声主唱；末段可增加不具身份指向的和声层",
+                "亲密、清晰、带少量不确定感的原创男声；不指向任何现实歌手",
+                "中低音区起步，副歌上移但保持可持续演唱",
+                "副歌第二遍加入三度/八度稀疏和声，桥段撤去和声",
+            ),
+            "female_lead": (
+                "原创女声主唱；末段可增加不具身份指向的和声层",
+                "亲密、清晰、带少量不确定感的原创女声；不指向任何现实歌手",
+                "中音区起步，副歌上移但避免高音炫技",
+                "副歌第二遍加入稀疏和声，桥段回到单一女声主唱",
+            ),
+            "duet": (
+                "原创男女对唱；以段落/回应句分配，不把角色标签唱进歌词",
+                "一位克制男声与一位清晰女声形成对话；均不指向任何现实歌手",
+                "两位主唱在舒适中音区对话，副歌汇合但不互相遮蔽",
+                "主歌以轮唱或回应句区分，副歌谨慎叠合，桥段留一位主唱独白",
+            ),
+        }.get(
+            request.vocal_preference,
+            (
+                "单一主唱；末段可增加不具身份指向的和声层",
+                "亲密、清晰、带少量不确定感；不指向任何现实歌手",
+                "中低音区起步，副歌上移但保持可持续演唱",
+                "副歌第二遍加入三度/八度稀疏和声，桥段撤去和声",
+            ),
+        )
         return VocalDesign(
-            voice_role="单一主唱；末段可增加不具身份指向的和声层",
-            character="亲密、清晰、带少量不确定感；不指向任何现实歌手",
-            vocal_range="中低音区起步，副歌上移但保持可持续演唱",
+            voice_role=role,
+            character=character,
+            vocal_range=vocal_range,
             delivery=delivery,
-            harmony_strategy="副歌第二遍加入三度/八度稀疏和声，桥段撤去和声",
+            harmony_strategy=harmony,
             processing=["轻度压缩", "短房间混响", "关键词尾部可用低电平 delay"],
             pronunciation_notes=[f"按{request.lyrics_language}自然语流处理", "核心钩子优先保证辅音与语义清晰"],
             avoid=["现实歌手声线模仿", "全程厚重和声", "为了情绪牺牲歌词可懂度"],
@@ -858,7 +937,7 @@ class HeuristicMusicEngine:
             lyric_direction=lyric_direction,
             lyric_content=lyric_content,
             provenance_note=(
-                "由 transparent-heuristic-baseline/heuristic-v2 生成；仅是可审阅创作提案，"
+                f"由 transparent-heuristic-baseline/{ENGINE_VERSION} 生成；仅是可审阅创作提案，"
                 "尚未经过音乐专家、LLM 或真实音频结果验证；未提交任何外部平台。"
             ),
         )

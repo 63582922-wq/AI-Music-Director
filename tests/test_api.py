@@ -54,7 +54,36 @@ def one_second_wav() -> bytes:
     return buffer.getvalue()
 
 
-def test_health_exposes_truthful_capability_boundaries() -> None:
+def test_health_exposes_truthful_capability_boundaries(monkeypatch) -> None:
+    monkeypatch.setattr(
+        main.service,
+        "registered_media_health_status",
+        lambda: "NOT_CHECKED",
+    )
+    monkeypatch.setattr(
+        main.service,
+        "list_projects",
+        lambda: (_ for _ in ()).throw(AssertionError("health decoded all projects")),
+    )
+    monkeypatch.setattr(
+        main.service,
+        "media_health",
+        lambda **_: (_ for _ in ()).throw(AssertionError("health ran a media audit")),
+    )
+    for status_reader in (
+        "_deepseek_status",
+        "_minimax_m3_status",
+        "_eleven_status",
+        "_minimax_status",
+        "_mureka_status",
+        "_stable_audio_status",
+        "_sunoapi_status",
+    ):
+        monkeypatch.setattr(
+            main,
+            status_reader,
+            lambda: (_ for _ in ()).throw(AssertionError("health read a credential")),
+        )
     with TestClient(main.app) as client:
         response = client.get("/api/health")
 
@@ -64,10 +93,13 @@ def test_health_exposes_truthful_capability_boundaries() -> None:
     assert payload["components"]["domain"] == "READY"
     assert payload["components"]["generation_adapter"].startswith("ELEVEN_MUSIC_")
     assert payload["components"]["heuristic"] == "READY"
+    assert payload["components"]["registered_media"] == "NOT_CHECKED"
+    assert payload["components"]["registered_media_freshness"] == "NOT_CHECKED"
     assert payload["components"]["agent_runtime"] in {
         "SDK_MISSING",
         "CREDENTIAL_MISSING",
         "CONFIGURED_UNVERIFIED",
+        "CHECK_PROVIDER_SETTINGS",
     }
 
     with TestClient(main.app) as client:
@@ -81,10 +113,12 @@ def test_health_exposes_truthful_capability_boundaries() -> None:
     assert payload["components"]["minimax_m3_primary"] in {
         "CONFIGURED_UNVERIFIED",
         "CREDENTIAL_MISSING",
+        "CHECK_PROVIDER_SETTINGS",
     }
     assert payload["components"]["deepseek_fallback"] in {
         "CONFIGURED_UNVERIFIED",
         "CREDENTIAL_MISSING",
+        "CHECK_PROVIDER_SETTINGS",
     }
     assert "audio_reference_physical_analysis" in capabilities["input_modalities"]
     assert capabilities["audio_understanding"] == "PHYSICAL_AND_HUMAN_EVIDENCE_ONLY"
@@ -383,7 +417,9 @@ def test_autonomous_route_reports_all_local_projection_losses_without_job(
 
             assert response.status_code == 422
             assert response.json()["detail"]["code"] == "NO_COMPATIBLE_GENERATION_ROUTE"
-            assert "没有提交、没有扣费" in response.json()["detail"]["reason"]
+            assert "没有提交，也没有扣费" in response.json()["detail"]["reason"]
+            assert "这是系统问题，作品无需修改" in response.json()["detail"]["reason"]
+            assert "Eleven Music、MiniMax" in response.json()["detail"]["reason"]
             persisted = client.get(f"/api/projects/{created['id']}").json()
             assert persisted["generation_jobs"] == []
     finally:
@@ -982,6 +1018,25 @@ def test_health_reports_corrupt_repository_as_degraded(tmp_path: Path) -> None:
             assert payload["status"] == "DEGRADED"
             assert payload["components"]["repository"] == "FAILED"
             assert payload["components"]["generation_adapter"].startswith("ELEVEN_MUSIC_")
+    finally:
+        main.service = original_service
+
+
+def test_explicit_media_audit_updates_repository_integrity_snapshot(tmp_path: Path) -> None:
+    original_service = main.service
+    repository = JsonProjectRepository(tmp_path / "projects")
+    main.service = MusicDirectorService(repository)
+    try:
+        with TestClient(main.app) as client:
+            assert client.get("/api/health").json()["components"]["repository"] == "READY"
+            (repository.root / "corrupt.json").write_text("not-json", encoding="utf-8")
+
+            audit = client.get("/api/media-health")
+            assert audit.status_code == 500
+            health_after_audit = client.get("/api/health").json()
+
+        assert health_after_audit["status"] == "DEGRADED"
+        assert health_after_audit["components"]["repository"] == "FAILED"
     finally:
         main.service = original_service
 

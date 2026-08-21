@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import inspect
+import json
 import math
 import os
 import socket
@@ -24,14 +26,19 @@ SUNOAPI_BASE_URL = "https://api.sunoapi.org"
 SUNOAPI_GENERATE_ENDPOINT = "/api/v1/generate"
 SUNOAPI_RECORD_ENDPOINT = "/api/v1/generate/record-info"
 SUNOAPI_CREDIT_ENDPOINT = "/api/v1/generate/credit"
+SUNOAPI_TIMESTAMPED_LYRICS_ENDPOINT = "/api/v1/generate/get-timestamped-lyrics"
 SUNOAPI_KEYCHAIN_SERVICE = "com.cft.ai-music-director.sunoapi-org-api-key"
 SUNOAPI_ENVIRONMENT_VARIABLE = "SUNOAPI_ORG_API_KEY"
 SUNOAPI_OUTPUT_FORMAT = "mp3"
-SUNOAPI_COMPILER_VERSION = "sunoapi-org-intent-v1"
+SUNOAPI_LEGACY_COMPILER_VERSION = "sunoapi-org-intent-v1"
+SUNOAPI_COMPILER_VERSION = "sunoapi-org-intent-v2"
 SUNOAPI_MODEL_IDS = frozenset(
     {"V4", "V4_5", "V4_5PLUS", "V4_5ALL", "V5", "V5_5"}
 )
-SUNOAPI_DEFAULT_MODEL_ID = "V5"
+# New ordinary projections use the newest model documented by SunoAPI.org.
+# Older model identifiers stay accepted here because an already-authorized,
+# frozen Job must remain executable and recoverable without being rewritten.
+SUNOAPI_DEFAULT_MODEL_ID = "V5_5"
 
 # The provider schema marks callBackUrl required even though it documents
 # record-info polling as an alternative.  A local desktop app has no safe,
@@ -147,6 +154,10 @@ class SunoApiAssetDownloadError(SunoApiInvalidResponseError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class SunoApiLyricsEvidenceError(SunoApiError):
+    """A read-only lyrics-evidence query failed; no music was submitted."""
+
+
 @dataclass(frozen=True)
 class SunoApiCreditVerification:
     available_credits: int
@@ -166,6 +177,38 @@ class SunoApiTrackAudio:
     provider_duration_ms: int | None
     content_type: str
     source_url: str
+    provider_prompt: str | None = None
+    provider_tags: str | None = None
+
+
+@dataclass(frozen=True)
+class SunoApiRecordedTrack:
+    song_id: str
+    provider_prompt: str | None
+    provider_tags: str | None
+
+
+@dataclass(frozen=True)
+class SunoApiTimestampedLyricSegment:
+    text: str
+    start_seconds: float
+    end_seconds: float
+    alignment_succeeded: bool
+
+
+@dataclass(frozen=True)
+class SunoApiTimestampedLyrics:
+    task_id: str
+    audio_id: str
+    segments: tuple[SunoApiTimestampedLyricSegment, ...]
+    provider_alignment_value: float | None
+    response_sha256: str
+    received_at: datetime
+    boundary: str = (
+        "SunoAPI.org returned timestamped lyric alignment for an existing task and "
+        "audio ID. This read-only evidence does not prove pronunciation, pitch, "
+        "emotion, voice identity, musical quality, or creator acceptance."
+    )
 
 
 class SunoApiRecoveryRequiredError(SunoApiAmbiguousSubmissionError):
@@ -373,6 +416,148 @@ class SunoApiAdapter:
         api_key = self._required_api_key()
         return await self._resolve_existing_task(api_key, normalized)
 
+    async def get_recorded_tracks(self, task_id: str) -> tuple[SunoApiRecordedTrack, ...]:
+        """Read provider-recorded prompts for one existing task; never generate."""
+
+        normalized = _validated_evidence_identity(task_id, label="task ID")
+        api_key = self._required_api_key()
+        record = await self._wait_for_record(api_key, normalized)
+        tracks = _extract_two_track_records(record, task_id=normalized)
+        task_prompt = _task_prompt_from_record(record)
+        return tuple(
+            SunoApiRecordedTrack(
+                song_id=_required_string(track.get("id"), "song ID", normalized),
+                provider_prompt=_optional_string(track.get("prompt")) or task_prompt,
+                provider_tags=_optional_string(track.get("tags")),
+            )
+            for track in tracks
+        )
+
+    async def get_timestamped_lyrics(
+        self,
+        task_id: str,
+        audio_id: str,
+    ) -> SunoApiTimestampedLyrics:
+        """Fetch timestamped lyrics for an existing output without generating music."""
+
+        normalized_task = _validated_evidence_identity(task_id, label="task ID")
+        normalized_audio = _validated_evidence_identity(audio_id, label="audio ID")
+        api_key = self._required_api_key()
+        try:
+            async with self._provider_client(
+                api_key,
+                self._verification_timeout_seconds,
+            ) as client:
+                response = await client.post(
+                    SUNOAPI_TIMESTAMPED_LYRICS_ENDPOINT,
+                    json={"taskId": normalized_task, "audioId": normalized_audio},
+                )
+        except (httpx.RequestError, TimeoutError, OSError) as exc:
+            raise SunoApiLyricsEvidenceError(
+                "SunoAPI.org timestamped lyrics could not be read; no music request was sent",
+                code="LYRICS_EVIDENCE_NETWORK_ERROR",
+            ) from exc
+
+        try:
+            envelope = _response_envelope(response, api_key)
+        except SunoApiInvalidResponseError as exc:
+            raise SunoApiLyricsEvidenceError(
+                "SunoAPI.org timestamped lyrics returned unreadable evidence",
+                code="LYRICS_EVIDENCE_INVALID_RESPONSE",
+                status_code=response.status_code,
+            ) from exc
+        provider_code = _provider_code(envelope)
+        if not 200 <= response.status_code < 300 or provider_code != 200:
+            code, _message = _safe_provider_error(
+                envelope,
+                api_key=api_key,
+                fallback="LYRICS_EVIDENCE_REJECTED",
+            )
+            raise SunoApiLyricsEvidenceError(
+                "SunoAPI.org timestamped lyrics query was rejected; no music request was sent",
+                code=code,
+                status_code=response.status_code,
+            )
+        data = envelope.get("data")
+        if not isinstance(data, Mapping):
+            raise SunoApiLyricsEvidenceError(
+                "SunoAPI.org timestamped lyrics omitted its evidence object",
+                code="LYRICS_EVIDENCE_INVALID_RESPONSE",
+                status_code=response.status_code,
+            )
+        raw_segments = data.get("alignedWords")
+        if not isinstance(raw_segments, list) or not 1 <= len(raw_segments) <= 2000:
+            raise SunoApiLyricsEvidenceError(
+                "SunoAPI.org timestamped lyrics omitted a bounded sung-text sequence",
+                code="LYRICS_EVIDENCE_INVALID_RESPONSE",
+                status_code=response.status_code,
+            )
+        segments: list[SunoApiTimestampedLyricSegment] = []
+        for raw in raw_segments:
+            if not isinstance(raw, Mapping):
+                raise SunoApiLyricsEvidenceError(
+                    "SunoAPI.org timestamped lyrics contained an invalid segment",
+                    code="LYRICS_EVIDENCE_INVALID_RESPONSE",
+                    status_code=response.status_code,
+                )
+            text = _optional_string(raw.get("word"))
+            start_seconds = _finite_nonnegative_number(raw.get("startS"))
+            end_seconds = _finite_nonnegative_number(raw.get("endS"))
+            succeeded = raw.get("success")
+            if (
+                text is None
+                or len(text) > 500
+                or start_seconds is None
+                or end_seconds is None
+                or end_seconds < start_seconds
+                or not isinstance(succeeded, bool)
+            ):
+                raise SunoApiLyricsEvidenceError(
+                    "SunoAPI.org timestamped lyrics contained an invalid segment",
+                    code="LYRICS_EVIDENCE_INVALID_RESPONSE",
+                    status_code=response.status_code,
+                )
+            segments.append(
+                SunoApiTimestampedLyricSegment(
+                    text=text,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    alignment_succeeded=succeeded,
+                )
+            )
+        alignment_value = _finite_number(data.get("hootCer"))
+        evidence_payload = {
+            "task_id": normalized_task,
+            "audio_id": normalized_audio,
+            "segments": [
+                {
+                    "text": item.text,
+                    "start_seconds": item.start_seconds,
+                    "end_seconds": item.end_seconds,
+                    "alignment_succeeded": item.alignment_succeeded,
+                }
+                for item in segments
+            ],
+            "provider_alignment_value": alignment_value,
+        }
+        response_sha256 = hashlib.sha256(
+            json.dumps(
+                evidence_payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        return SunoApiTimestampedLyrics(
+            task_id=normalized_task,
+            audio_id=normalized_audio,
+            segments=tuple(segments),
+            provider_alignment_value=alignment_value,
+            response_sha256=response_sha256,
+            received_at=datetime.now(timezone.utc),
+        )
+
     async def _resolve_existing_task(
         self,
         api_key: str,
@@ -388,8 +573,16 @@ class SunoApiAdapter:
                 code=exc.code,
                 task_id=task_id,
             ) from exc
+        task_prompt = _task_prompt_from_record(record)
         download_results = await asyncio.gather(
-            *(self._download_track(track, task_id=task_id) for track in tracks),
+            *(
+                self._download_track(
+                    track,
+                    task_id=task_id,
+                    fallback_prompt=task_prompt,
+                )
+                for track in tracks
+            ),
             return_exceptions=True,
         )
         successful = tuple(
@@ -543,6 +736,7 @@ class SunoApiAdapter:
         record: Mapping[str, Any],
         *,
         task_id: str,
+        fallback_prompt: str | None = None,
     ) -> SunoApiTrackAudio:
         song_id = _required_string(record.get("id"), "provider song ID", task_id)
         source_url = _required_string(record.get("audioUrl"), "audio URL", task_id)
@@ -567,6 +761,10 @@ class SunoApiAdapter:
                     provider_duration_ms=duration_ms,
                     content_type=content_type,
                     source_url=_redacted_asset_reference(final_url),
+                    provider_prompt=(
+                        _optional_string(record.get("prompt")) or fallback_prompt
+                    ),
+                    provider_tags=_optional_string(record.get("tags")),
                 )
             except (httpx.RequestError, TimeoutError, OSError, SunoApiAssetDownloadError) as exc:
                 last_error = exc
@@ -972,14 +1170,53 @@ def _optional_string(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _task_prompt_from_record(record: Mapping[str, Any]) -> str | None:
+    """Read the provider's task-level prompt without persisting its raw envelope."""
+
+    param = record.get("param")
+    if isinstance(param, str):
+        try:
+            decoded = json.loads(param)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        param = decoded
+    if not isinstance(param, Mapping):
+        return None
+    return _optional_string(param.get("prompt"))
+
+
+def _validated_evidence_identity(value: str, *, label: str) -> str:
+    normalized = value.strip()
+    if not normalized or len(normalized) > 240:
+        raise SunoApiLyricsEvidenceError(
+            f"SunoAPI.org lyrics evidence requires a valid {label}",
+            code="LYRICS_EVIDENCE_IDENTITY_INVALID",
+        )
+    return normalized
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _finite_nonnegative_number(value: object) -> float | None:
+    number = _finite_number(value)
+    return number if number is not None and number >= 0 else None
+
+
 __all__ = [
     "SUNOAPI_BASE_URL",
     "SUNOAPI_COMPILER_VERSION",
     "SUNOAPI_CREDIT_ENDPOINT",
+    "SUNOAPI_TIMESTAMPED_LYRICS_ENDPOINT",
     "SUNOAPI_DEFAULT_MODEL_ID",
     "SUNOAPI_ENVIRONMENT_VARIABLE",
     "SUNOAPI_GENERATE_ENDPOINT",
     "SUNOAPI_KEYCHAIN_SERVICE",
+    "SUNOAPI_LEGACY_COMPILER_VERSION",
     "SUNOAPI_MODEL_IDS",
     "SUNOAPI_OUTPUT_FORMAT",
     "SUNOAPI_POLLING_CALLBACK_URL",
@@ -992,9 +1229,13 @@ __all__ = [
     "SunoApiError",
     "SunoApiGenerationResult",
     "SunoApiInvalidResponseError",
+    "SunoApiLyricsEvidenceError",
     "SunoApiPayloadError",
     "SunoApiRejectedError",
     "SunoApiRecoveryRequiredError",
     "SunoApiTrackAudio",
+    "SunoApiRecordedTrack",
+    "SunoApiTimestampedLyricSegment",
+    "SunoApiTimestampedLyrics",
     "SunoApiVerificationError",
 ]

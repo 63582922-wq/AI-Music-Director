@@ -44,7 +44,10 @@ class GenerationContractModel(BaseModel):
 
 class GenerationRequirement(GenerationContractModel):
     id: str = Field(min_length=1, max_length=160)
-    statement: str = Field(min_length=1, max_length=2000)
+    # Creative prose has already passed the frozen DirectionRun schema.  The
+    # provider-neutral bridge must preserve it; only provider compilers may
+    # compress or reject text against a documented provider limit.
+    statement: str = Field(min_length=1)
     source_refs: tuple[str, ...] = ()
     enforcement_surface: ProjectionSurface
     criticality: ProjectionCriticality
@@ -54,7 +57,7 @@ class GenerationRequirement(GenerationContractModel):
 class GenerationLyricSection(GenerationContractModel):
     id: str = Field(min_length=1, max_length=120)
     order: int = Field(ge=0)
-    name: str = Field(min_length=1, max_length=240)
+    name: str = Field(min_length=1)
     role: Literal[
         "verse",
         "pre_chorus",
@@ -68,9 +71,9 @@ class GenerationLyricSection(GenerationContractModel):
         "other",
     ]
     section_type: Literal["vocal", "instrumental"]
-    purpose: str = Field(default="", max_length=1200)
+    purpose: str = ""
     lyrics: tuple[str, ...] = Field(default=(), max_length=100)
-    vocal_delivery: str = Field(default="", max_length=1200)
+    vocal_delivery: str = ""
 
     @model_validator(mode="after")
     def lyrics_match_type(self) -> "GenerationLyricSection":
@@ -111,21 +114,21 @@ class GenerationLyricsContract(GenerationContractModel):
 
 
 class MusicIdentityIntent(GenerationContractModel):
-    genre: str = Field(min_length=1, max_length=1200)
+    genre: str = Field(min_length=1)
     # This is the reviewed creative pulse, not a provider capability bound.
     bpm: int = Field(gt=0)
-    key_mode: str = Field(min_length=1, max_length=500)
-    meter: str = Field(min_length=1, max_length=120)
+    key_mode: str = Field(min_length=1)
+    meter: str = Field(min_length=1)
     texture: tuple[str, ...] = Field(default=(), max_length=24)
     instrumentation: tuple[str, ...] = Field(default=(), max_length=32)
-    dynamic_arc: str = Field(default="", max_length=2000)
-    mix_perspective: str = Field(default="", max_length=2000)
+    dynamic_arc: str = ""
+    mix_perspective: str = ""
 
 
 class SectionGenerationIntent(GenerationContractModel):
     id: str = Field(min_length=1, max_length=120)
     order: int = Field(ge=0)
-    name: str = Field(min_length=1, max_length=240)
+    name: str = Field(min_length=1)
     role: Literal[
         "verse",
         "pre_chorus",
@@ -141,10 +144,10 @@ class SectionGenerationIntent(GenerationContractModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(gt=0)
     energy: float = Field(ge=0, le=1)
-    narrative_function: str = Field(min_length=1, max_length=1600)
+    narrative_function: str = Field(min_length=1)
     sound_actions: tuple[str, ...] = Field(min_length=1, max_length=24)
     lyric_section_ids: tuple[str, ...] = Field(default=(), max_length=30)
-    vocal_delivery: str = Field(default="", max_length=1600)
+    vocal_delivery: str = ""
 
     @model_validator(mode="after")
     def end_follows_start(self) -> "SectionGenerationIntent":
@@ -155,23 +158,23 @@ class SectionGenerationIntent(GenerationContractModel):
 
 class VocalGenerationIntent(GenerationContractModel):
     decision: Literal["required", "forbidden"]
-    voice_role: str = Field(default="", max_length=800)
-    character: str = Field(default="", max_length=1600)
-    vocal_range: str = Field(default="", max_length=500)
-    delivery: str = Field(default="", max_length=2000)
-    harmony_strategy: str = Field(default="", max_length=1600)
+    voice_role: str = ""
+    character: str = ""
+    vocal_range: str = ""
+    delivery: str = ""
+    harmony_strategy: str = ""
     processing: tuple[str, ...] = Field(default=(), max_length=24)
     pronunciation_notes: tuple[str, ...] = Field(default=(), max_length=24)
     avoid: tuple[str, ...] = Field(default=(), max_length=24)
-    source_direction: str = Field(default="", max_length=1200)
+    source_direction: str = ""
 
 
 class SoundGenerationIntent(GenerationContractModel):
     foreground: tuple[str, ...] = Field(default=(), max_length=24)
     midground: tuple[str, ...] = Field(default=(), max_length=24)
     background: tuple[str, ...] = Field(default=(), max_length=24)
-    spatial_strategy: str = Field(default="", max_length=2000)
-    dynamic_strategy: str = Field(default="", max_length=2000)
+    spatial_strategy: str = ""
+    dynamic_strategy: str = ""
     mix_notes: tuple[str, ...] = Field(default=(), max_length=32)
     avoid: tuple[str, ...] = Field(default=(), max_length=24)
 
@@ -179,7 +182,7 @@ class SoundGenerationIntent(GenerationContractModel):
 class GenerationRevisionDirective(GenerationContractModel):
     id: str = Field(min_length=1, max_length=160)
     evidence_refs: tuple[str, ...] = ()
-    problem_statement: str = Field(min_length=1, max_length=2000)
+    problem_statement: str = Field(min_length=1)
     preserve: tuple[str, ...] = Field(default=(), max_length=16)
     change: tuple[str, ...] = Field(default=(), max_length=16)
     unconfirmed_hypotheses: tuple[str, ...] = Field(default=(), max_length=16)
@@ -191,11 +194,15 @@ class MusicGenerationIntent(GenerationContractModel):
     run_id: str
     source_revision: int = Field(ge=1)
     input_brief_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    delivery_target: str = Field(min_length=1, max_length=2000)
+    delivery_target: str = Field(min_length=1)
     target_duration_ms: int = Field(gt=0)
-    creative_goal: str = Field(min_length=1, max_length=5000)
-    creative_summary_zh: str = Field(default="", max_length=5000)
-    creative_summary_en: str = Field(default="", max_length=5000)
+    creative_goal: str = Field(min_length=1)
+    creative_summary_zh: str = ""
+    creative_summary_en: str = ""
+    # Provider-scoped reusable singing voice selected by the user.  Only the
+    # compatible adapter may consume this identity; other routes must be
+    # excluded before paid confirmation.
+    voice_profile_id: str | None = None
     requirements: tuple[GenerationRequirement, ...]
     vocal: VocalGenerationIntent
     lyrics: GenerationLyricsContract
