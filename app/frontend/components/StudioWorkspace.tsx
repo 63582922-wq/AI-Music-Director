@@ -420,6 +420,14 @@ function lyricsForEditing(run: DirectionRun | null) {
     .join("\n\n") ?? "";
 }
 
+function lyricLineFingerprint(lyrics: string) {
+  return lyrics
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !(line.startsWith("[") && line.endsWith("]")))
+    .join("\n");
+}
+
 function userRevisionBasis(run: DirectionRun | null): UserRevisionBasis | null {
   const basis = run?.revision_basis;
   if (
@@ -556,7 +564,6 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
   const [planEditScope, setPlanEditScope] = useState<PlanEditScope>("overall");
   const [planInstruction, setPlanInstruction] = useState("");
   const [planSectionNames, setPlanSectionNames] = useState<string[]>([]);
-  const [provideReplacementLyrics, setProvideReplacementLyrics] = useState(false);
   const [replacementLyrics, setReplacementLyrics] = useState("");
   const [uploading, setUploading] = useState(false);
   const [pendingAudioFiles, setPendingAudioFiles] = useState<File[]>([]);
@@ -630,6 +637,8 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
   const run = project
     ? creativeRuns.find((item) => item.id === focusedRunId) ?? preferredRun(project)
     : null;
+  const currentLyricsText = lyricsForEditing(run);
+  const editedLyricsChanged = lyricLineFingerprint(replacementLyrics) !== lyricLineFingerprint(currentLyricsText);
   const takes = useMemo(
     () => project?.takes.filter((take) => take.run_id === run?.id) ?? [],
     [project, run?.id],
@@ -844,8 +853,7 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
     setPlanEditScope(scope);
     setPlanInstruction(run.revision_instruction ?? "");
     setPlanSectionNames([]);
-    setProvideReplacementLyrics(false);
-    setReplacementLyrics("");
+    setReplacementLyrics(scope === "lyrics" ? lyricsForEditing(parent) : "");
     setPlanEditing(true);
     setError(null);
     setNotice("已回到上一版。补充想替换的真实细节后，Agent 会基于它重新制作。 ");
@@ -1096,10 +1104,16 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
     setPlanEditScope(scope);
     setPlanInstruction("");
     setPlanSectionNames([]);
-    setProvideReplacementLyrics(false);
-    setReplacementLyrics("");
+    setReplacementLyrics(scope === "lyrics" ? lyricsForEditing(run) : "");
     setPlanEditing(true);
     setError(null);
+  }
+
+  function selectPlanEditScope(scope: PlanEditScope) {
+    setPlanEditScope(scope);
+    setPlanSectionNames([]);
+    setPlanInstruction("");
+    setReplacementLyrics(scope === "lyrics" ? lyricsForEditing(run) : "");
   }
 
   function togglePlanSection(name: string) {
@@ -1133,7 +1147,20 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
   }
 
   async function submitPlanEdit() {
-    if (!run || planInstruction.trim().length < 3) return;
+    const instruction = planEditScope === "lyrics"
+      ? planInstruction.trim() || "按我编辑后的完整歌词作为本次修改条件，逐行保留，不要自行改写。"
+      : planInstruction.trim();
+    if (!run || instruction.length < 3) return;
+    if (planEditScope === "lyrics") {
+      if (replacementLyrics.trim().length < 3) {
+        setError("请先编辑完整歌词，再提交这次修改。");
+        return;
+      }
+      if (!editedLyricsChanged) {
+        setError("当前歌词还没有变化，请至少修改一行歌词后再提交。");
+        return;
+      }
+    }
     if (planEditScope === "arrangement" && planSectionNames.length === 0) {
       setError("请至少选择一个要调整的段落。");
       return;
@@ -1142,15 +1169,17 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
     try {
       const revision = await createUserPlanRevision(
         planEditScope,
-        planInstruction,
+        instruction,
         planSectionNames,
-        provideReplacementLyrics ? replacementLyrics : null,
+        planEditScope === "lyrics" ? replacementLyrics : null,
       );
       if (!revision) return;
       setFocusedRunId(revision.id);
       setPlanEditing(false);
       await load();
-      setNotice("Agent 正在按你的修改制作新方案；旧方案与已有音频会保留，不会产生音乐费用。");
+      setNotice(planEditScope === "lyrics"
+        ? "已把你编辑后的歌词作为本次修改条件提交；Agent 正在制作新方案，旧方案与已有音频会保留。"
+        : "Agent 正在按你的修改制作新方案；旧方案与已有音频会保留，不会产生音乐费用。");
     } catch (caught) { setError(friendlyWorkspaceError(caught)); }
     finally { setBusy(false); }
   }
@@ -1492,7 +1521,7 @@ export default function StudioWorkspace({ projectId }: { projectId: string }) {
 
       {pendingAudioFiles.length > 0 && <div className="modal-backdrop" role="presentation"><section className="generation-modal audio-source-modal" role="dialog" aria-modal="true" aria-labelledby="audio-source-title"><button className="modal-close" type="button" onClick={closeAudioSourceDialog} disabled={uploading} aria-label="关闭"><X size={19} /></button><div className="eyebrow">加入参考音频 · 不生成音乐</div><h2 id="audio-source-title">这段声音可以怎样参考？</h2><p>{pendingAudioFiles.length === 1 ? `文件：${pendingAudioFiles[0].name}` : `共 ${pendingAudioFiles.length} 个音频文件`}</p><label className="modal-field">你对音频拥有什么权利？<select value={audioRightsBasis} onChange={(event) => setAudioRightsBasis(event.target.value as AudioSourceRightsBasis | "")}><option value="">请选择真实情况</option>{Object.entries(audioRightsLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="modal-field">想参考什么？<textarea value={audioBorrowIntent} onChange={(event) => setAudioBorrowIntent(event.target.value)} placeholder="例如：参考鼓点的松弛感、低音的律动和副歌前的留白；不要复制旋律。" /></label><label className="modal-field">明确不要什么？<textarea value={audioAvoidIntent} onChange={(event) => setAudioAvoidIntent(event.target.value)} /></label><p className="audio-source-boundary">系统会检查音频文件，并把你写下的参考范围交给 Agent。当前不会克隆歌手声线，也不会把参考曲旋律当成你的旋律。</p><button className="primary-button wide" type="button" disabled={uploading || !audioRightsBasis || audioBorrowIntent.trim().length < 3} onClick={submitAudioSources}>{uploading ? "正在加入…" : "确认并加入作品"}</button></section></div>}
       {editing && <div className="modal-backdrop" role="presentation"><section className="generation-modal edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-title"><button className="modal-close" type="button" onClick={() => setEditing(false)} aria-label="关闭"><X size={19} /></button><div className="eyebrow">更新灵感</div><h2 id="edit-title">修改作品描述</h2><p>保存后，Agent 会根据新的描述制作一版方案；已有方案和试听会保留。</p><label className="modal-field">作品名称<input value={titleDraft} onChange={(event) => setTitleDraft(event.target.value)} /></label><label className="modal-field">这次想表达什么？<textarea value={inspirationDraft} onChange={(event) => setInspirationDraft(event.target.value)} /></label><div className="edit-choice-grid"><label className="modal-field">歌词语言<select value={lyricsLanguageDraft} onChange={(event) => setLyricsLanguageDraft(event.target.value)}><option value="由 Agent 决定">由 Agent 决定</option><option value="中文">中文</option><option value="英文">英文演唱（附中文对照）</option><option value="中英文">中英文演唱</option></select></label><label className="modal-field">人声偏好<select value={vocalPreferenceDraft} onChange={(event) => setVocalPreferenceDraft(event.target.value as typeof vocalPreferenceDraft)}><option value="agent_decides">由 Agent 决定</option><option value="male_lead">男声主唱</option><option value="female_lead">女声主唱</option><option value="duet">男女对唱</option></select></label></div><p className="edit-choice-note">“英文演唱”只把英文歌词交给音乐模型，中文对照单独生成、仅供阅读；“中英文演唱”会把两种语言都写进演唱歌词。人声效果仍以试听为准。</p><button className="primary-button wide" type="button" disabled={busy || !inspirationDraft.trim()} onClick={saveDescription}>{busy ? "正在保存…" : "保存并制作新方案"}</button></section></div>}
-      {planEditing && <div className="modal-backdrop" role="presentation"><section className="generation-modal plan-edit-modal" role="dialog" aria-modal="true" aria-labelledby="plan-edit-title"><button className="modal-close" type="button" onClick={() => setPlanEditing(false)} aria-label="关闭"><X size={19} /></button><div className="eyebrow">方案修改 · 不生成音乐</div><h2 id="plan-edit-title">你想改这版的哪里？</h2><p>这会建立一个新的文字方案版本。原方案、原歌词和已生成的音频都会保留；只有之后点击生成音乐才会产生费用。</p><div className="plan-edit-scopes" role="group" aria-label="修改范围"><button type="button" className={planEditScope === "overall" ? "selected" : ""} onClick={() => { setPlanEditScope("overall"); setPlanSectionNames([]); setProvideReplacementLyrics(false); setReplacementLyrics(""); }}><strong>整体方向</strong><span>情绪、风格、旋律记忆点或人声感觉</span></button><button type="button" className={planEditScope === "lyrics" ? "selected" : ""} onClick={() => { setPlanEditScope("lyrics"); setPlanSectionNames([]); setProvideReplacementLyrics(false); setReplacementLyrics(""); }}><strong>歌词改写</strong><span>默认由 Agent 重写；没有实际演唱歌词变化就不会完成新方案</span></button><button type="button" className={planEditScope === "arrangement" ? "selected" : ""} onClick={() => { setPlanEditScope("arrangement"); setProvideReplacementLyrics(false); setReplacementLyrics(""); }}><strong>段落编曲</strong><span>只改指定段落的推进、配器或能量</span></button></div>{planEditScope === "arrangement" && <fieldset className="plan-section-picker"><legend>选择要调整的段落</legend>{planSections.map((name) => <label key={name}><input type="checkbox" checked={planSectionNames.includes(name)} onChange={() => togglePlanSection(name)} /> {name}</label>)}</fieldset>}{planEditScope === "lyrics" && <><details className="current-lyrics-reference"><summary>查看当前歌词</summary><pre>{lyricsForEditing(run) || "当前方案没有演唱歌词。"}</pre></details><label className="replacement-toggle"><input type="checkbox" checked={provideReplacementLyrics} onChange={(event) => { setProvideReplacementLyrics(event.target.checked); if (!event.target.checked) setReplacementLyrics(""); }} /> 我提供完整新版歌词，并要求逐行保留</label>{provideReplacementLyrics && <p className="replacement-locked-note">这会锁定你粘贴的每一句：Agent 会把它写入方案，但不会再改写其中任何字句。若希望 Agent 重写，请不要勾选这一项。</p>}{provideReplacementLyrics && <label className="modal-field">完整新版歌词<textarea value={replacementLyrics} onChange={(event) => setReplacementLyrics(event.target.value)} placeholder="粘贴或写入完整新版歌词；段落标题不会被当成演唱歌词。" /></label>}</>}<label className="modal-field">告诉 Agent 怎么改<textarea value={planInstruction} onChange={(event) => setPlanInstruction(event.target.value)} placeholder={planEditScope === "lyrics" ? "例如：歌词要贴近真实生活：保留分手后的克制，但把抽象比喻改成租房、通勤或晚餐里的具体动作。" : planEditScope === "arrangement" ? "例如：Bridge 留白后加入一次弦乐推进，再进入最后一次副歌。" : "例如：副歌更有释放感，保留目前的克制与中文咬字。"} /></label><button className="primary-button wide" type="button" disabled={busy || planInstruction.trim().length < 3 || (planEditScope === "arrangement" && planSectionNames.length === 0) || (planEditScope === "lyrics" && provideReplacementLyrics && replacementLyrics.trim().length < 3)} onClick={submitPlanEdit}>{busy ? "正在制作新方案…" : "按这个修改制作新方案"}</button></section></div>}
+      {planEditing && <div className="modal-backdrop" role="presentation"><section className="generation-modal plan-edit-modal" role="dialog" aria-modal="true" aria-labelledby="plan-edit-title"><button className="modal-close" type="button" onClick={() => setPlanEditing(false)} aria-label="关闭"><X size={19} /></button><div className="eyebrow">方案修改 · 不生成音乐</div><h2 id="plan-edit-title">你想改这版的哪里？</h2><p>这会建立一个新的文字方案版本。原方案、原歌词和已生成的音频都会保留；只有之后点击生成音乐才会产生费用。</p><div className="plan-edit-scopes" role="group" aria-label="修改范围"><button type="button" className={planEditScope === "overall" ? "selected" : ""} onClick={() => selectPlanEditScope("overall")}><strong>整体方向</strong><span>情绪、风格、旋律记忆点或人声感觉</span></button><button type="button" className={planEditScope === "lyrics" ? "selected" : ""} onClick={() => selectPlanEditScope("lyrics")}><strong>歌词改写</strong><span>直接编辑当前歌词，改好后作为本次修改条件逐行保留</span></button><button type="button" className={planEditScope === "arrangement" ? "selected" : ""} onClick={() => selectPlanEditScope("arrangement")}><strong>段落编曲</strong><span>只改指定段落的推进、配器或能量</span></button></div>{planEditScope === "arrangement" && <fieldset className="plan-section-picker"><legend>选择要调整的段落</legend>{planSections.map((name) => <label key={name}><input type="checkbox" checked={planSectionNames.includes(name)} onChange={() => togglePlanSection(name)} /> {name}</label>)}</fieldset>}{planEditScope === "lyrics" && <><span className="lyrics-edit-boundary"><strong>编辑后的歌词就是修改条件</strong><span>下面的完整歌词会直接提交给本次方案修改，并逐行保留；Agent 不会再自行改写字句。</span></span><label className="modal-field lyrics-edit-field">编辑完整歌词<textarea aria-label="编辑完整歌词" value={replacementLyrics} onChange={(event) => setReplacementLyrics(event.target.value)} placeholder="在这里直接改写完整歌词；段落标题可以保留，不会被当成演唱歌词。" /></label><p className="replacement-locked-note">请至少修改一行歌词。只有歌词真正发生变化，才会创建新的文字方案版本。</p></>}<label className="modal-field">{planEditScope === "lyrics" ? "补充说明（可选）" : "告诉 Agent 怎么改"}<textarea value={planInstruction} onChange={(event) => setPlanInstruction(event.target.value)} placeholder={planEditScope === "lyrics" ? "可不填；上面编辑后的歌词已经是本次修改条件。也可以补充：保留副歌第一句，第二段写得更具体。" : planEditScope === "arrangement" ? "例如：Bridge 留白后加入一次弦乐推进，再进入最后一次副歌。" : "例如：副歌更有释放感，保留目前的克制与中文咬字。"} /></label><button className="primary-button wide" type="button" disabled={busy || (planEditScope === "lyrics" ? replacementLyrics.trim().length < 3 || !editedLyricsChanged : planInstruction.trim().length < 3) || (planEditScope === "arrangement" && planSectionNames.length === 0)} onClick={submitPlanEdit}>{busy ? "正在制作新方案…" : planEditScope === "lyrics" ? "按编辑后的歌词制作新方案" : "按这个修改制作新方案"}</button></section></div>}
       {generationPreview && <GenerationConfirmation preview={generationPreview} project={project} rights={rights} busy={busy} onRights={setRights} onClose={() => setGenerationPreview(null)} onModeChange={previewGenerationSelection} onConfirm={confirmGeneration} />}
     </main>
   );

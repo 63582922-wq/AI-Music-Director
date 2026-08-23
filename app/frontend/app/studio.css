@@ -134,6 +134,7 @@ button { cursor:pointer; }
 .translation-action > p { flex-basis:100%; margin:0; color:#a44b37; font-size:11px; line-height:1.5; }
 .translation-action:has(> p) { flex-wrap:wrap; }
 .replacement-locked-note { margin:8px 0 0; padding:8px 10px; border-left:2px solid var(--studio-coral); background:#fcf3ee; color:#805446; font-size:12px; line-height:1.55; }
+.lyrics-edit-boundary { display:grid; gap:4px; margin:0 0 12px; padding:10px 12px; border-left:2px solid var(--studio-coral); background:#fff8f4; color:var(--studio-ink); font-size:12px; line-height:1.5; }.lyrics-edit-boundary span { color:var(--studio-muted); font-size:11px; }.lyrics-edit-field textarea { min-height:250px; resize:vertical; font-family:var(--studio-serif); line-height:1.65; }
 .plan-review-note { display:grid; gap:3px; width:100%; margin:0 0 12px; padding:9px 10px; border-left:2px solid var(--studio-coral); background:#fcf3ee; color:#805446; font-size:11px; line-height:1.5; }
 .plan-review-note strong { margin:0; color:#8d402e; font-family:var(--studio-sans); font-size:11px; }
 .direction-actions { display:flex; width:100%; gap:8px; }
