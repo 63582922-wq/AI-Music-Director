@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections import Counter
 from copy import deepcopy
 from contextlib import nullcontext
@@ -1359,35 +1360,51 @@ class MusicDirectorService:
         )
 
     @staticmethod
-    def _reviewed_lyric_sections(run: DirectionRun) -> dict[str, tuple[str, ...]]:
+    def _reviewed_lyric_sections(
+        run: DirectionRun,
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
         song_plan = run.outputs.song_plan
         if song_plan is None:
-            return {}
-        return {
-            section.name.strip().casefold(): tuple(
-                line.strip() for line in section.lyrics if line.strip()
+            return ()
+        return tuple(
+            (
+                section.name.strip(),
+                tuple(line.strip() for line in section.lyrics if line.strip()),
             )
             for section in song_plan.sections
             if section.section_type == "vocal"
-        }
+        )
+
+    @staticmethod
+    def _lyric_section_label_key(label: str) -> str:
+        """Normalize repeatable section labels without merging real verses."""
+
+        key = " ".join(label.strip().casefold().replace("_", "-").split())
+        match = re.fullmatch(
+            r"(pre-chorus|post-chorus|chorus|refrain|hook)(?:\s+\d+)?",
+            key,
+        )
+        return match.group(1) if match else key
 
     @staticmethod
     def _lyric_edit_template_sections(
         template: str,
-    ) -> dict[str, tuple[tuple[str, str], ...]]:
-        sections: dict[str, list[tuple[str, str]]] = {}
+    ) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+        """Parse the editor text while preserving repeated section occurrences."""
+
+        sections: list[tuple[str, list[tuple[str, str]]]] = []
         current: str | None = None
         for raw_line in template.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
             if line.startswith("[") and line.endswith("]"):
-                current = line[1:-1].strip().casefold()
-                sections.setdefault(current, [])
+                current = line[1:-1].strip()
+                sections.append((current, []))
                 continue
             if line.startswith("【") and line.endswith("】"):
-                current = line[1:-1].strip().casefold()
-                sections.setdefault(current, [])
+                current = line[1:-1].strip()
+                sections.append((current, []))
                 continue
             marker = lyric_edit_marker_text(line)
             if marker is not None:
@@ -1395,11 +1412,11 @@ class MusicDirectorService:
                     raise InvalidRunStateError(
                         "局部歌词指令必须放在对应段落标题下方。"
                     )
-                sections.setdefault(current, []).append(("marker", marker))
+                sections[-1][1].append(("marker", marker))
                 continue
             if current is not None:
-                sections.setdefault(current, []).append(("literal", line))
-        return {name: tuple(tokens) for name, tokens in sections.items()}
+                sections[-1][1].append(("literal", line))
+        return tuple((name, tuple(tokens)) for name, tokens in sections)
 
     @classmethod
     def _assert_local_lyric_edit_scope(
@@ -1416,22 +1433,57 @@ class MusicDirectorService:
         if not template_sections:
             raise InvalidRunStateError("局部歌词模板没有可识别的段落内容。")
 
-        for section_name, tokens in template_sections.items():
-            if section_name not in parent_sections:
+        if len(result_sections) != len(parent_sections):
+            raise InvalidRunStateError(
+                "Agent 修改了歌词段落结构；局部歌词修改只能替换引号指令所在位置。"
+            )
+        for (parent_name, _), (result_name, _) in zip(
+            parent_sections,
+            result_sections,
+            strict=True,
+        ):
+            if cls._lyric_section_label_key(parent_name) != cls._lyric_section_label_key(
+                result_name
+            ):
+                raise InvalidRunStateError(
+                    "Agent 修改了歌词段落结构；局部歌词修改只能替换引号指令所在位置。"
+                )
+
+        template_index = 0
+        matched_templates: dict[int, tuple[tuple[str, str], ...]] = {}
+        for section_name, tokens in template_sections:
+            section_key = cls._lyric_section_label_key(section_name)
+            while template_index < len(parent_sections):
+                parent_name, parent_lines = parent_sections[template_index]
+                if cls._lyric_section_label_key(parent_name) == section_key:
+                    matched_templates[template_index] = tokens
+                    template_index += 1
+                    break
+                if result_sections[template_index][1] != parent_lines:
+                    raise InvalidRunStateError(
+                        "Agent 修改了未被局部歌词模板标记的歌词段落。"
+                    )
+                template_index += 1
+            else:
                 raise InvalidRunStateError(
                     f"局部歌词模板引用了当前方案不存在的段落：{section_name}"
                 )
-            result_lines = result_sections.get(section_name)
-            if result_lines is None:
+
+        for section_index in range(template_index, len(parent_sections)):
+            if result_sections[section_index][1] != parent_sections[section_index][1]:
                 raise InvalidRunStateError(
-                    f"Agent 修改后缺少原段落，未保留局部歌词锚点：{section_name}"
+                    "Agent 修改了未被局部歌词模板标记的歌词段落。"
                 )
+
+        for section_index, tokens in matched_templates.items():
+            result_lines = result_sections[section_index][1]
             cursor = 0
             for token_index, (kind, value) in enumerate(tokens):
                 if kind == "literal":
                     if cursor >= len(result_lines) or result_lines[cursor] != value:
                         raise InvalidRunStateError(
-                            "局部歌词修改影响了未标记歌词；请只在需要修改的位置放置引号指令。"
+                            "Agent 没有逐字保留你编辑器里未加引号的歌词；"
+                            "请只把需要 Agent 改写的位置写成单独引号指令。"
                         )
                     cursor += 1
                     continue
@@ -1464,12 +1516,6 @@ class MusicDirectorService:
             if tokens and tokens[-1][0] == "literal" and cursor != len(result_lines):
                 raise InvalidRunStateError(
                     "Agent 在局部歌词指令之外新增了未标记歌词。"
-                )
-
-        for section_name, parent_lines in parent_sections.items():
-            if section_name not in template_sections and result_sections.get(section_name) != parent_lines:
-                raise InvalidRunStateError(
-                    "Agent 修改了未被局部歌词模板标记的段落。"
                 )
 
     @classmethod
