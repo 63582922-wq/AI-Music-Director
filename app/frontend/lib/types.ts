@@ -587,6 +587,7 @@ export interface UserRevisionBasis {
   instruction: string;
   section_names: string[];
   replacement_lyrics: string | null;
+  lyrics_edit_template: string | null;
   selection_sha256: string;
 }
 

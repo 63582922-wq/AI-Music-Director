@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from .generation_reconciliation import GenerationReconciliationRecord
+from .lyrics_contract import lyric_edit_directives
 from .take_comparison import TakeComparisonEvidence
 from .take_feedback import TakeFeedbackJointRevisionBasis, TakeFeedbackSelection
 
@@ -279,7 +280,7 @@ class CreateProjectRequest(StrictModel):
     lyrics_fidelity: LyricsFidelity = "preserve_meaning"
     vocal_direction: str | None = None
     vocal_preference: VocalPreference = "agent_decides"
-    # Provider-scoped saved voice.  The actual provider identity is resolved
+    # Provider-scoped saved voice. The actual provider identity is resolved
     # from the voice library; it is never accepted from the browser.
     voice_profile_id: str | None = Field(default=None, max_length=120)
     reference_notes: str | None = None
@@ -380,6 +381,7 @@ class UserRevisionPreflightRequest(StrictModel):
     instruction: str = Field(min_length=3, max_length=5_000)
     section_names: list[str] = Field(default_factory=list, max_length=12)
     replacement_lyrics: str | None = Field(default=None, min_length=3, max_length=30_000)
+    lyrics_edit_template: str | None = Field(default=None, min_length=3, max_length=30_000)
     model: str | None = Field(default=None, min_length=1, max_length=120)
     max_total_tokens: int | None = Field(default=None, ge=1000, le=2_000_000)
 
@@ -401,6 +403,17 @@ class UserRevisionPreflightRequest(StrictModel):
             raise ValueError("replacement_lyrics must contain at least 3 non-space characters")
         return normalized
 
+    @field_validator("lyrics_edit_template")
+    @classmethod
+    def normalized_lyrics_edit_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError("lyrics_edit_template must contain at least 3 non-space characters")
+        lyric_edit_directives(normalized)
+        return normalized
+
     @field_validator("section_names")
     @classmethod
     def unique_section_names(cls, value: list[str]) -> list[str]:
@@ -419,6 +432,10 @@ class UserRevisionPreflightRequest(StrictModel):
             raise ValueError("section_names are only valid for arrangement refinement")
         if self.scope != "lyrics" and self.replacement_lyrics is not None:
             raise ValueError("replacement_lyrics are only valid for lyrics refinement")
+        if self.scope != "lyrics" and self.lyrics_edit_template is not None:
+            raise ValueError("lyrics_edit_template is only valid for lyrics refinement")
+        if self.replacement_lyrics is not None and self.lyrics_edit_template is not None:
+            raise ValueError("replacement_lyrics and lyrics_edit_template are mutually exclusive")
         return self
 
 
@@ -1667,7 +1684,19 @@ class UserRevisionBasis(StrictModel):
     instruction: str = Field(min_length=3, max_length=5_000)
     section_names: list[str] = Field(default_factory=list, max_length=12)
     replacement_lyrics: str | None = Field(default=None, min_length=3, max_length=30_000)
+    lyrics_edit_template: str | None = Field(default=None, min_length=3, max_length=30_000)
     selection_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("lyrics_edit_template")
+    @classmethod
+    def normalized_lyrics_edit_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError("lyrics_edit_template must contain at least 3 non-space characters")
+        lyric_edit_directives(normalized)
+        return normalized
 
     @model_validator(mode="after")
     def basis_is_internally_consistent(self) -> "UserRevisionBasis":
@@ -1677,12 +1706,21 @@ class UserRevisionBasis(StrictModel):
             raise ValueError("section_names are only valid for arrangement refinement")
         if self.scope != "lyrics" and self.replacement_lyrics is not None:
             raise ValueError("replacement_lyrics are only valid for lyrics refinement")
+        if self.scope != "lyrics" and self.lyrics_edit_template is not None:
+            raise ValueError("lyrics_edit_template is only valid for lyrics refinement")
+        if self.replacement_lyrics is not None and self.lyrics_edit_template is not None:
+            raise ValueError("replacement_lyrics and lyrics_edit_template are mutually exclusive")
         payload = {
             "scope": self.scope,
             "instruction": self.instruction,
             "section_names": self.section_names,
             "replacement_lyrics": self.replacement_lyrics,
         }
+        # Historical user revisions were hashed before local edit templates
+        # existed.  Keep their selection hashes valid when the optional field
+        # is absent; new templates are included in the frozen hash.
+        if self.lyrics_edit_template is not None:
+            payload["lyrics_edit_template"] = self.lyrics_edit_template
         encoded = json.dumps(
             payload,
             ensure_ascii=False,

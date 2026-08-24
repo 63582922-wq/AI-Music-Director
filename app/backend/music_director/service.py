@@ -268,7 +268,7 @@ from .quality import (
     contains_named_existing_work_reference,
     validate_direction_outputs,
 )
-from .lyrics_contract import parse_lyrics_seed
+from .lyrics_contract import lyric_edit_marker_text, parse_lyrics_seed
 from .repository import JsonProjectRepository
 from .reference_audio import (
     MAX_REFERENCE_AUDIO_ASSETS,
@@ -285,6 +285,15 @@ from .source_assets import (
     SourceAssetError,
     SourceAssetStore,
 )
+
+
+def _user_revision_basis_context_dump(basis: UserRevisionBasis) -> dict[str, object]:
+    """Keep the frozen context shape stable for revisions created pre-template."""
+
+    payload = basis.model_dump(mode="json")
+    if basis.lyrics_edit_template is None:
+        payload.pop("lyrics_edit_template", None)
+    return payload
 from .take_acceptance import TakeAcceptanceContractError, build_take_acceptance
 from .take_comparison import (
     CreateTakeComparisonRequest,
@@ -1313,6 +1322,8 @@ class MusicDirectorService:
             if request.replacement_lyrics is not None
             else None,
         }
+        if request.lyrics_edit_template is not None:
+            payload["lyrics_edit_template"] = request.lyrics_edit_template.strip()
         encoded = json.dumps(
             payload,
             ensure_ascii=False,
@@ -1346,6 +1357,120 @@ class MusicDirectorService:
             for line in section.lyrics
             if line.strip()
         )
+
+    @staticmethod
+    def _reviewed_lyric_sections(run: DirectionRun) -> dict[str, tuple[str, ...]]:
+        song_plan = run.outputs.song_plan
+        if song_plan is None:
+            return {}
+        return {
+            section.name.strip().casefold(): tuple(
+                line.strip() for line in section.lyrics if line.strip()
+            )
+            for section in song_plan.sections
+            if section.section_type == "vocal"
+        }
+
+    @staticmethod
+    def _lyric_edit_template_sections(
+        template: str,
+    ) -> dict[str, tuple[tuple[str, str], ...]]:
+        sections: dict[str, list[tuple[str, str]]] = {}
+        current: str | None = None
+        for raw_line in template.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = line[1:-1].strip().casefold()
+                sections.setdefault(current, [])
+                continue
+            if line.startswith("【") and line.endswith("】"):
+                current = line[1:-1].strip().casefold()
+                sections.setdefault(current, [])
+                continue
+            marker = lyric_edit_marker_text(line)
+            if marker is not None:
+                if current is None:
+                    raise InvalidRunStateError(
+                        "局部歌词指令必须放在对应段落标题下方。"
+                    )
+                sections.setdefault(current, []).append(("marker", marker))
+                continue
+            if current is not None:
+                sections.setdefault(current, []).append(("literal", line))
+        return {name: tuple(tokens) for name, tokens in sections.items()}
+
+    @classmethod
+    def _assert_local_lyric_edit_scope(
+        cls,
+        parent: DirectionRun,
+        result: DirectionRun,
+        template: str,
+    ) -> None:
+        """Ensure a local template did not allow unrelated lyric drift."""
+
+        template_sections = cls._lyric_edit_template_sections(template)
+        parent_sections = cls._reviewed_lyric_sections(parent)
+        result_sections = cls._reviewed_lyric_sections(result)
+        if not template_sections:
+            raise InvalidRunStateError("局部歌词模板没有可识别的段落内容。")
+
+        for section_name, tokens in template_sections.items():
+            if section_name not in parent_sections:
+                raise InvalidRunStateError(
+                    f"局部歌词模板引用了当前方案不存在的段落：{section_name}"
+                )
+            result_lines = result_sections.get(section_name)
+            if result_lines is None:
+                raise InvalidRunStateError(
+                    f"Agent 修改后缺少原段落，未保留局部歌词锚点：{section_name}"
+                )
+            cursor = 0
+            for token_index, (kind, value) in enumerate(tokens):
+                if kind == "literal":
+                    if cursor >= len(result_lines) or result_lines[cursor] != value:
+                        raise InvalidRunStateError(
+                            "局部歌词修改影响了未标记歌词；请只在需要修改的位置放置引号指令。"
+                        )
+                    cursor += 1
+                    continue
+                next_literal = next(
+                    next_value
+                    for next_kind, next_value in tokens[token_index + 1 :]
+                    if next_kind == "literal"
+                ) if any(
+                    next_kind == "literal"
+                    for next_kind, _ in tokens[token_index + 1 :]
+                ) else None
+                if next_literal is None:
+                    if cursor >= len(result_lines):
+                        raise InvalidRunStateError(
+                            "Agent 没有为局部歌词指令生成新的演唱歌词。"
+                        )
+                    cursor = len(result_lines)
+                    continue
+                try:
+                    next_index = result_lines.index(next_literal, cursor)
+                except ValueError as exc:
+                    raise InvalidRunStateError(
+                        "Agent 没有保留局部歌词指令后方的未标记歌词。"
+                    ) from exc
+                if next_index == cursor:
+                    raise InvalidRunStateError(
+                        "Agent 没有为局部歌词指令生成新的演唱歌词。"
+                    )
+                cursor = next_index
+            if tokens and tokens[-1][0] == "literal" and cursor != len(result_lines):
+                raise InvalidRunStateError(
+                    "Agent 在局部歌词指令之外新增了未标记歌词。"
+                )
+
+        for section_name, parent_lines in parent_sections.items():
+            if section_name not in template_sections and result_sections.get(section_name) != parent_lines:
+                raise InvalidRunStateError(
+                    "Agent 修改了未被局部歌词模板标记的段落。"
+                )
 
     @classmethod
     def _validate_user_lyric_change_request(
@@ -1438,6 +1563,12 @@ class MusicDirectorService:
         if basis.scope == "lyrics":
             before_lines = cls._reviewed_lyric_lines(parent)
             after_lines = cls._reviewed_lyric_lines(result)
+            if basis.lyrics_edit_template is not None:
+                cls._assert_local_lyric_edit_scope(
+                    parent,
+                    result,
+                    basis.lyrics_edit_template,
+                )
             if before_lines == after_lines:
                 raise UserRevisionNoEffectError(
                     "你要求修改歌词，但新版的演唱歌词没有任何实际变化；"
@@ -1448,6 +1579,9 @@ class MusicDirectorService:
             if basis.replacement_lyrics is not None:
                 protected.insert(0, "你提供的完整新版歌词已按逐行保留要求写入")
                 summary = "已采用你提供的完整新版歌词，并保留为后续音乐生成的唯一演唱文本。"
+            elif basis.lyrics_edit_template is not None:
+                protected.insert(0, "未标记歌词按原文保留，只改动引号指令所在位置")
+                summary = "已按局部歌词指令生成新方案；未标记歌词保持不变，是否更好听仍需试听确认。"
             else:
                 summary = "Agent 已改写实际演唱歌词；修改只验证文字方案差异，是否更好听仍需试听确认。"
             return UserRevisionEffect(
@@ -1510,7 +1644,12 @@ class MusicDirectorService:
     @staticmethod
     def _user_revision_instruction(basis: UserRevisionBasis) -> str:
         if basis.scope == "lyrics":
-            suffix = "；用户已提供完整新版歌词，必须逐行保留" if basis.replacement_lyrics else ""
+            if basis.replacement_lyrics:
+                suffix = "；用户已提供完整新版歌词，必须逐行保留"
+            elif basis.lyrics_edit_template:
+                suffix = "；用户提供了局部歌词编辑模板，只改引号指令槽位，未标记歌词必须原文保留"
+            else:
+                suffix = ""
             return f"用户要修改歌词：{basis.instruction}{suffix}"
         if basis.scope == "arrangement":
             return (
@@ -4612,7 +4751,7 @@ class MusicDirectorService:
             reasons.append("新任务固定使用 V5.5；超过 360 秒会在提交前明确拒绝")
             candidates.append(("sunoapi_org", score, None, reasons))
         if saved_voice_id:
-            # A provider voice identity is not portable.  Do not silently
+            # A provider voice identity is not portable. Never silently
             # degrade to another model and claim the user's voice was used.
             candidates = [candidate for candidate in candidates if candidate[0] == "mureka_music"]
             if not candidates:
@@ -9687,7 +9826,9 @@ class MusicDirectorService:
                 "baseline_complete_outputs": parent.outputs.model_dump(
                     mode="json", exclude_none=True
                 ),
-                "user_plan_refinement": user_revision_basis.model_dump(mode="json"),
+                "user_plan_refinement": _user_revision_basis_context_dump(
+                    user_revision_basis
+                ),
                 "user_instruction": user_instruction,
             }
             if critic is not None:

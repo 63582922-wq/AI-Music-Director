@@ -541,10 +541,16 @@ class OpenAIAgentEngine:
             dict,
         )
         user_revision_contract = revision_context.get("user_plan_refinement")
+        user_local_lyric_edit = (
+            isinstance(user_revision_contract, dict)
+            and user_revision_contract.get("scope") == "lyrics"
+            and bool(user_revision_contract.get("lyrics_edit_template"))
+        )
         user_requested_lyric_rewrite = (
             isinstance(user_revision_contract, dict)
             and user_revision_contract.get("scope") == "lyrics"
             and not user_revision_contract.get("replacement_lyrics")
+            and not user_local_lyric_edit
         )
         specs.append(
             (
@@ -600,6 +606,16 @@ class OpenAIAgentEngine:
                     "replacement for your stage while preserving the frozen baseline outside the requested "
                     "scope. Treat the user_plan_refinement as the primary change contract. If it contains "
                     "replacement_lyrics, preserve those lines exactly in order and do not sing labels or notes. "
+                    + (
+                        "If it contains lyrics_edit_template, treat each standalone quoted line such as "
+                        "‘这段歌词改成英文’ as an instruction slot, never as sung text. Compare the template "
+                        "with the frozen baseline: the lines omitted around that slot are the local material to "
+                        "rewrite. Preserve every unquoted lyric line, section, and order exactly; replace only "
+                        "the quoted slots with one or more singable lines that satisfy the quoted instruction. "
+                        "Never emit quotation marks, edit instructions, or section labels as lyrics. "
+                        if user_local_lyric_edit
+                        else ""
+                    )
                     + (
                         "This is an Agent-authored lyric rewrite: the Music Compiler MUST replace material "
                         "sung lyric lines in song_plan rather than copying the baseline lyrics verbatim. "
