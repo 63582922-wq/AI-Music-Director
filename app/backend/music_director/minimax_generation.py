@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -22,9 +24,14 @@ from .lyrics_contract import (
 
 
 LEGACY_MINIMAX_COMPILER_VERSION = "minimax-music-tokenplan-v2"
-MINIMAX_COMPILER_VERSION = "minimax-music-intent-v3"
+PREVIOUS_MINIMAX_COMPILER_VERSION = "minimax-music-intent-v3"
+MINIMAX_COMPILER_VERSION = "minimax-music-intent-v4"
 MINIMAX_EXECUTABLE_FROZEN_COMPILER_VERSIONS = frozenset(
-    {LEGACY_MINIMAX_COMPILER_VERSION, MINIMAX_COMPILER_VERSION}
+    {
+        LEGACY_MINIMAX_COMPILER_VERSION,
+        PREVIOUS_MINIMAX_COMPILER_VERSION,
+        MINIMAX_COMPILER_VERSION,
+    }
 )
 MINIMAX_DEFAULT_MODEL_ID = "music-3.0"
 MINIMAX_COMPATIBLE_MODEL_IDS = frozenset({"music-3.0", "music-2.6"})
@@ -41,6 +48,20 @@ MINIMAX_TOKEN_PLAN_SOURCE_URL = (
     "https://platform.minimaxi.com/docs/guides/pricing-token-plan"
 )
 QUOTE_TTL = timedelta(hours=24)
+
+# These requirements already have dedicated payload fields or compact control
+# atoms. Repeating their full Work Order wording in the 2,000-character prompt
+# consumed the same semantics twice and could block a valid long-form song.
+_STRUCTURED_REQUIREMENT_IDS = frozenset(
+    {
+        "intent-fact",
+        "duration-delivery",
+        "creation-mode",
+        "vocal-decision",
+        "lyrics-language",
+        "vocal-preference",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -267,11 +288,12 @@ def compile_minimax_generation_preflight_from_intent(
                     for section in intent.lyrics.sections
                 ],
                 criticality="MUST",
-                status="DIRECT",
+                status="COMPILED",
                 provider_paths=("lyrics",),
                 reason=(
-                    "Reviewed lyric words are preserved; unambiguous speaker labels "
-                    "are compiled into vocal direction and never sent as sung text"
+                    "Reviewed singable words and supported section roles are compiled into the lyrics field; "
+                    "local section IDs and performance metadata are not claimed as direct provider controls, "
+                    "and unambiguous speaker labels are moved to vocal direction rather than sung text."
                 ),
                 budget_outcome="kept",
             )
@@ -280,6 +302,8 @@ def compile_minimax_generation_preflight_from_intent(
     else:
         payload["is_instrumental"] = True
         vocal_status = "forbidden"
+
+    coverage.extend(_minimax_structured_requirement_coverage(intent))
 
     loss = projection_loss_report(intent, coverage)
     if not loss.passed:
@@ -310,20 +334,42 @@ def _intent_prompt_atoms(
     *,
     target_duration_ms: int,
 ) -> list[_PromptAtom]:
-    atoms: list[_PromptAtom] = []
+    mode_text = (
+        "Mode: original vocal song with reviewed lyrics; provider lyric rewrite off."
+        if intent.vocal.decision == "required"
+        else "Mode: original instrumental composition; no vocals."
+    )
+    atoms: list[_PromptAtom] = [
+        _PromptAtom(
+            path="provider.mode",
+            value={
+                "vocal_decision": intent.vocal.decision,
+                "lyrics_decision": intent.lyrics.decision,
+            },
+            text=mode_text,
+            compact_text=mode_text,
+            criticality="MUST",
+            approximation_allowed=False,
+        )
+    ]
     for requirement in intent.requirements:
         if requirement.enforcement_surface != "provider_creative":
+            continue
+        if requirement.id in _STRUCTURED_REQUIREMENT_IDS:
             continue
         atoms.append(
             _PromptAtom(
                 path=f"requirements[{requirement.id}]",
                 value=requirement.model_dump(mode="json"),
                 text=f"Required: {requirement.statement}",
-                compact_text=f"Required: {_bounded_prompt_component(requirement.statement, 180)}",
+                compact_text=_bounded_prompt_component(
+                    f"Required: {requirement.statement}",
+                    180,
+                ),
                 criticality=requirement.criticality,
                 base_status=(
                     "APPROXIMATE"
-                    if requirement.id == "duration-delivery"
+                    if requirement.id in {"duration-delivery", "vocal-preference"}
                     else "COMPILED"
                 ),
                 approximation_allowed=requirement.approximation_allowed,
@@ -355,7 +401,10 @@ def _intent_prompt_atoms(
                 path="creative_goal",
                 value=intent.creative_goal,
                 text=f"Creative direction: {summary}",
-                compact_text=f"Creative direction: {_bounded_prompt_component(summary, 280)}",
+                compact_text=_complete_prompt_component(
+                    f"Creative direction: {summary}",
+                    180,
+                ),
                 criticality="MUST",
                 approximation_allowed=True,
             ),
@@ -367,13 +416,14 @@ def _intent_prompt_atoms(
                     f"{intent.identity.genre}; {intent.identity.bpm} BPM; "
                     f"{intent.identity.key_mode}; {intent.identity.meter}."
                 ),
+                compact_text=_compact_genre_identity(intent),
                 criticality="MUST",
             ),
             _PromptAtom(
                 path="identity.instrumentation",
                 value=intent.identity.instrumentation,
                 text="Instrumentation: " + "; ".join(intent.identity.instrumentation) + ".",
-                compact_text="Instrumentation: " + ", ".join(intent.identity.instrumentation[:6]) + ".",
+                compact_text=_compact_instrumentation(intent.identity.instrumentation),
                 criticality="MUST",
             ),
             _PromptAtom(
@@ -387,7 +437,10 @@ def _intent_prompt_atoms(
                 path="identity.dynamic_arc",
                 value=intent.identity.dynamic_arc,
                 text=f"Whole-song arc: {intent.identity.dynamic_arc}",
-                compact_text=f"Whole-song arc: {_bounded_prompt_component(intent.identity.dynamic_arc, 180)}",
+                compact_text=_complete_prompt_component(
+                    f"Whole-song arc: {intent.identity.dynamic_arc}",
+                    140,
+                ),
                 criticality="MUST",
             ),
         ]
@@ -404,8 +457,8 @@ def _intent_prompt_atoms(
                         f"energy {section.energy:.2f}; {section.narrative_function}."
                     ),
                     compact_text=(
-                        f"S{section.order + 1} {section.role} {seconds}: "
-                        f"energy {section.energy:.2f}."
+                        f"S{section.order + 1} {section.role} {seconds} "
+                        f"e{section.energy:.2f}."
                     ),
                     criticality="MUST",
                 ),
@@ -413,7 +466,10 @@ def _intent_prompt_atoms(
                     path=f"sections[{section.id}].sound_actions",
                     value=section.sound_actions,
                     text="Actions: " + "; ".join(section.sound_actions) + ".",
-                    compact_text="Actions: " + "; ".join(section.sound_actions[:2]) + ".",
+                    compact_text=_compact_section_actions(
+                        section.order + 1,
+                        section.sound_actions,
+                    ),
                     criticality="MUST",
                 ),
             ]
@@ -443,13 +499,27 @@ def _intent_prompt_atoms(
                     f"{intent.vocal.character}; {intent.vocal.delivery}; "
                     f"{intent.vocal.harmony_strategy}; {intent.vocal.source_direction}."
                 ),
-                compact_text=(
-                    "Vocal direction: "
-                    f"{_bounded_prompt_component(intent.vocal.delivery, 160)}"
+                compact_text=_bounded_prompt_component(
+                    f"Vocal direction: {intent.vocal.delivery}",
+                    160,
                 ),
                 criticality="SHOULD",
             )
         )
+        if intent.vocal.source_direction:
+            atoms.append(
+                _PromptAtom(
+                    path="vocal.source_direction",
+                    value=intent.vocal.source_direction,
+                    text=f"Vocal identity: {intent.vocal.source_direction}.",
+                    compact_text=_compact_vocal_identity(
+                        intent.vocal.source_direction
+                    ),
+                    criticality="MUST",
+                    base_status="APPROXIMATE",
+                    approximation_allowed=True,
+                )
+            )
     atoms.extend(
         [
             _PromptAtom(
@@ -468,9 +538,9 @@ def _intent_prompt_atoms(
                     )
                     + "."
                 ),
-                compact_text=(
-                    "Sound design: "
-                    f"{_bounded_prompt_component(intent.sound.spatial_strategy, 140)}"
+                compact_text=_bounded_prompt_component(
+                    f"Sound design: {intent.sound.spatial_strategy}",
+                    140,
                 ),
                 criticality="SHOULD",
             ),
@@ -488,12 +558,223 @@ def _intent_prompt_atoms(
                     "Creative duration target: approximately "
                     f"{round(target_duration_ms / 1000)} seconds; actual duration is provider inferred."
                 ),
+                compact_text=(
+                    f"Duration target ~{round(target_duration_ms / 1000)}s; "
+                    "provider determines final length."
+                ),
                 criticality="MUST",
                 base_status="APPROXIMATE",
             ),
         ]
     )
     return [atom for atom in atoms if atom.text.strip(" .:;")]
+
+
+def _minimax_structured_requirement_coverage(
+    intent: MusicGenerationIntent,
+) -> list[IntentProjectionCoverage]:
+    """Prove standard requirements without repeating their full prose."""
+
+    result: list[IntentProjectionCoverage] = []
+    mode_path = "lyrics" if intent.vocal.decision == "required" else "is_instrumental"
+    for requirement in intent.requirements:
+        if (
+            requirement.enforcement_surface != "provider_creative"
+            or requirement.id not in _STRUCTURED_REQUIREMENT_IDS
+        ):
+            continue
+        if requirement.id == "duration-delivery":
+            paths = ("prompt",)
+            status: Literal["COMPILED", "APPROXIMATE"] = "APPROXIMATE"
+            reason = "Duration is carried once as a compact provider-inferred target"
+            budget_outcome = "compressed"
+        elif requirement.id in {"creation-mode", "vocal-decision"}:
+            paths = ("prompt", mode_path)
+            status = "COMPILED"
+            reason = "Creation and vocal mode are bound to the compact mode atom and payload shape"
+            budget_outcome = "not_applicable"
+        elif requirement.id == "lyrics-language":
+            paths = ("lyrics",)
+            status = "COMPILED"
+            reason = "The reviewed words carry the requested sung language in the lyrics field"
+            budget_outcome = "not_applicable"
+        elif requirement.id == "vocal-preference":
+            paths = ("prompt",)
+            status = "APPROXIMATE"
+            reason = "The requested vocal role is carried once as a compact vocal identity"
+            budget_outcome = "compressed"
+        else:
+            paths = ("prompt",)
+            status = "COMPILED"
+            reason = "The requested work type is represented by the creative direction and mode atom"
+            budget_outcome = "not_applicable"
+        result.append(
+            coverage_item(
+                intent_path=f"requirements[{requirement.id}]",
+                value=requirement.model_dump(mode="json"),
+                criticality=requirement.criticality,
+                status=status,
+                provider_paths=paths,
+                reason=reason,
+                budget_outcome=budget_outcome,
+            )
+        )
+    return result
+
+
+def _compact_genre_identity(intent: MusicGenerationIntent) -> str:
+    label = _complete_label(intent.identity.genre, max_characters=105)
+    if not label:
+        genre_tokens = _controlled_music_tokens((intent.identity.genre,))
+        label = ", ".join(genre_tokens[:3])
+    if not label:
+        return ""
+    candidate = (
+        f"Music identity: {label}; {intent.identity.bpm} BPM; "
+        f"{intent.identity.key_mode}; {intent.identity.meter}."
+    )
+    return candidate if len(candidate) <= 170 else ""
+
+
+def _compact_instrumentation(values: Sequence[str]) -> str:
+    tokens = _controlled_music_tokens(values)
+    if not tokens:
+        tokens = [
+            label
+            for value in values
+            if (label := _complete_label(value, max_characters=36))
+        ]
+    selected: list[str] = []
+    for token in tokens:
+        candidate = "Instrumentation: " + ", ".join((*selected, token)) + "."
+        if len(candidate) > 160:
+            break
+        selected.append(token)
+    return "Instrumentation: " + ", ".join(selected) + "." if selected else ""
+
+
+def _compact_section_actions(section_number: int, values: Sequence[str]) -> str:
+    joined = " ".join(values).casefold()
+    instruments = _controlled_music_tokens(values)[:5]
+    action_map: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("key change", "转调"), "key-change"),
+        (("drop out", "fade out", "撤去", "淡出"), "drop"),
+        (("fade in", "enters", "re-enter", "加入", "进入"), "enter"),
+        (("build", "rises", "increases", "peak", "full arrangement", "增强", "推进", "峰值"), "build"),
+        (("swell", "渐强"), "swell"),
+        (("sustained", "holds", "延音", "保持"), "sustain"),
+        (("sparse", "low volume", "soft", "稀疏", "轻柔", "低音量"), "sparse"),
+        (("exposed", "alone", "独奏", "暴露"), "expose"),
+        (("echo", "回声"), "echo"),
+        (("brighter", "brightness", "明亮"), "brighten"),
+    )
+    actions = [
+        token
+        for needles, token in action_map
+        if any(needle in joined for needle in needles)
+    ][:3]
+    tokens = _stable_unique_strings([*instruments, *actions])
+    if not tokens:
+        first = next(
+            (
+                label
+                for value in values
+                if (label := _complete_label(value, max_characters=62))
+            ),
+            "",
+        )
+        tokens = [first] if first else []
+    prefix = f"S{section_number} actions: "
+    selected: list[str] = []
+    for token in tokens:
+        candidate = prefix + ", ".join((*selected, token)) + "."
+        if len(candidate) > 88:
+            break
+        selected.append(token)
+    return prefix + ", ".join(selected) + "." if selected else ""
+
+
+def _compact_vocal_identity(value: str) -> str:
+    normalized = " ".join(value.split()).casefold()
+    if "alternating male and female" in normalized or "duet" in normalized:
+        return "Vocal identity: alternating male/female leads."
+    if "male lead" in normalized:
+        return "Vocal identity: original male lead."
+    if "female lead" in normalized:
+        return "Vocal identity: original female lead."
+    complete = _complete_label(value, max_characters=72)
+    return f"Vocal identity: {complete}." if complete else ""
+
+
+def _complete_prompt_component(value: str, max_characters: int) -> str:
+    """Keep complete source sentences without an ambiguous trailing fragment."""
+
+    bounded = _bounded_prompt_component(value, max_characters)
+    if bounded.endswith("…"):
+        return bounded.removesuffix("…").rstrip(" .;,:，；。") + "."
+    return bounded
+
+
+def _complete_label(value: str, *, max_characters: int) -> str:
+    """Return one complete label/clause; never take a raw character slice."""
+
+    compact = _compact_prompt_text(value)
+    candidates = re.split(
+        r"\s+/\s+User style anchors:|\s+[—–]\s+|[;(（；\n]",
+        compact,
+        maxsplit=1,
+    )
+    label = candidates[0].strip(" .,:，。")
+    if label and len(label) <= max_characters:
+        return label
+    bounded = _bounded_prompt_component(compact, max_characters)
+    return bounded.removesuffix("…").strip(" .;,:，；。") if bounded else ""
+
+
+def _controlled_music_tokens(values: Sequence[str]) -> list[str]:
+    joined = " ".join(values).casefold()
+    mappings: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("alternating male and female", "男女对唱"), "male/female duet"),
+        (("backing vocal", "harmony vocal", "和声"), "backing vocals"),
+        (("male lead vocal", "男声主唱"), "male lead"),
+        (("female lead vocal", "女声主唱"), "female lead"),
+        (("lead vocal", "主唱"), "lead vocal"),
+        (("felt piano", "毛毡钢琴"), "felt piano"),
+        (("piano", "钢琴"), "piano"),
+        (("acoustic guitar", "原声吉他", "木吉他"), "acoustic guitar"),
+        (("guitar", "吉他"), "guitar"),
+        (("cello", "大提琴"), "cello"),
+        (("violin", "viola", "strings", "弦乐"), "strings"),
+        (("brushed drum", "brushes", "刷鼓"), "brushed drums"),
+        (("frame drum", "框鼓"), "frame drum"),
+        (("hand percussion", "手打击乐"), "hand percussion"),
+        (("drum", "鼓"), "drums"),
+        (("percussion", "打击乐"), "percussion"),
+        (("analog pad", "模拟 pad"), "analog pad"),
+        (("pad", "铺底"), "pad"),
+        (("synth", "合成器"), "synth"),
+        (("bass", "贝斯", "低音"), "bass"),
+        (("brass", "铜管"), "brass"),
+        (("flute", "长笛"), "flute"),
+        (("sax", "萨克斯"), "saxophone"),
+    )
+    return _stable_unique_strings(
+        token
+        for needles, token in mappings
+        if any(needle in joined for needle in needles)
+    )
+
+
+def _stable_unique_strings(values: Sequence[str] | Any) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        normalized = " ".join(str(value).split())
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            seen.add(key)
+            result.append(normalized)
+    return result
 
 
 def _pack_prompt_atoms(
@@ -513,7 +794,9 @@ def _pack_prompt_atoms(
     coverage: list[IntentProjectionCoverage] = []
     for index, atom in enumerate(ordered):
         full = _compact_prompt_text(atom.text)
-        compact = _compact_prompt_text(atom.compact_text or full)
+        compact = _compact_prompt_text(
+            atom.compact_text if atom.compact_text is not None else full
+        )
         separator_cost = 1 if rendered else 0
         remaining = MINIMAX_MAX_PROMPT_CHARACTERS - used - separator_cost
         future_must = [
@@ -522,7 +805,14 @@ def _pack_prompt_atoms(
             if candidate.criticality == "MUST"
         ]
         reserved = sum(
-            len(_compact_prompt_text(candidate.compact_text or candidate.text)) + 1
+            len(
+                _compact_prompt_text(
+                    candidate.compact_text
+                    if candidate.compact_text is not None
+                    else candidate.text
+                )
+            )
+            + 1
             for candidate in future_must
         )
         available = max(0, remaining - reserved)
@@ -702,24 +992,38 @@ def _compact_prompt_text(value: str) -> str:
 
 
 def _bounded_prompt_component(value: str, max_characters: int) -> str:
-    """Fit one semantic component at a readable boundary without changing others."""
+    """Fit one component using only complete semantic units.
+
+    The previous last-resort character slice could emit incomplete instructions
+    such as ``Structure: ... bridge…`` or split an unbroken token.  Returning an
+    empty string when no complete unit fits lets the semantic atom packer record
+    a drop (and block a mandatory atom) instead of sending a fragment.
+    """
 
     compact = _compact_prompt_text(value)
     if len(compact) <= max_characters:
         return compact
     if max_characters < 2:
-        return compact[:max_characters]
+        return ""
 
-    candidate = compact[: max_characters - 1]
-    boundary_positions = [
-        candidate.rfind(boundary)
-        for boundary in (". ", "; ", ": ", ", ", "。", "；", "，", " ")
-    ]
-    boundary = max(boundary_positions)
-    minimum_readable_cut = max(32, int(max_characters * 0.55))
-    if boundary >= minimum_readable_cut:
-        candidate = candidate[: boundary + 1]
-    return candidate.rstrip(" .;,:，；。") + "…"
+    units = tuple(
+        unit.strip(" .;,:，；。")
+        for unit in re.split(
+            r"(?:[。！？；]+|[.!?;](?:\s+|$))",
+            compact,
+        )
+        if unit.strip(" .;,:，；。")
+    )
+    selected: list[str] = []
+    content_budget = max_characters - 1  # reserve one visible omission marker
+    for unit in units:
+        candidate = "; ".join((*selected, unit))
+        if len(candidate) > content_budget:
+            break
+        selected.append(unit)
+    if not selected:
+        return ""
+    return "; ".join(selected) + "…"
 
 
 def _compile_lyrics(song_plan: SongPlan) -> str:
@@ -800,6 +1104,7 @@ __all__ = [
     "MINIMAX_COMPILER_VERSION",
     "MINIMAX_EXECUTABLE_FROZEN_COMPILER_VERSIONS",
     "LEGACY_MINIMAX_COMPILER_VERSION",
+    "PREVIOUS_MINIMAX_COMPILER_VERSION",
     "MINIMAX_DEFAULT_MODEL_ID",
     "MINIMAX_FALLBACK_POINTS_ESTIMATE",
     "MINIMAX_OUTPUT_FORMAT",

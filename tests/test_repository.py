@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import wave
@@ -39,12 +40,124 @@ def test_repository_round_trip(tmp_path: Path) -> None:
     restored = repository.get(project.id)
 
     assert restored == project
-    assert restored.schema_version == 14
+    assert restored.schema_version == 17
+    assert restored.lyric_translations == []
     assert restored.take_comparisons == []
     assert restored.search_rounds == []
     assert restored.audio_evidence == []
     assert (tmp_path / "projects" / f"{project.id}.json").is_file()
     assert repository.list() == [project]
+
+
+def test_repository_migrates_v14_take_to_empty_audio_qc_slot(tmp_path: Path) -> None:
+    repository = JsonProjectRepository(tmp_path / "projects")
+    service = MusicDirectorService(repository)
+    project = service.create_project(
+        CreateProjectRequest(title="Legacy audio QC", inspiration="旧项目没有音频体检证据")
+    )
+    take = GenerationTake(
+        id="take-v14",
+        project_id=project.id,
+        run_id="legacy-run",
+        filename="legacy.mp3",
+        relative_path=f"{project.id}/legacy.mp3",
+        sha256="a" * 64,
+        mime_type="audio/mpeg",
+        size_bytes=128,
+        duration_seconds=1,
+        provider="Legacy provider",
+        imported_at=datetime.now(timezone.utc),
+    )
+    payload = project.model_dump(mode="json")
+    payload["schema_version"] = 14
+    legacy_take = take.model_dump(mode="json")
+    legacy_take.pop("audio_qc")
+    payload["takes"] = [legacy_take]
+    path = repository.root / f"{project.id}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    migrated = repository.get(project.id)
+
+    assert migrated.schema_version == 17
+    assert migrated.takes[0].audio_qc is None
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 14
+    repository.save(migrated)
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["schema_version"] == 17
+    assert persisted["takes"][0]["audio_qc"] is None
+
+
+def test_repository_migrates_v15_suno_lyrics_checksum_from_frozen_prompt(
+    tmp_path: Path,
+) -> None:
+    repository = JsonProjectRepository(tmp_path / "projects")
+    service = MusicDirectorService(repository)
+    project = service.create_project(
+        CreateProjectRequest(
+            title="Legacy Suno lyric contract",
+            inspiration="写一首关于雨停以后重新出发的中文歌",
+            creation_mode="vocal_song",
+            intent="原创中文人声作品",
+            vocals="vocal",
+            lyrics_language="中文",
+            lyrics_seed="雨停了\n灯还亮着",
+        )
+    )
+    run = service.create_run(project.id, StartRunRequest(engine="heuristic"))
+    completed = asyncio.run(service.execute_run(project.id, run.id))
+    service.select_run(project.id, SelectRunRequest(run_id=completed.id))
+    job = service.create_generation_job(
+        project.id,
+        CreateGenerationJobRequest(
+            run_id=completed.id,
+            adapter="sunoapi_org",
+            duration_seconds=180,
+            terms_attested=True,
+        ),
+    )
+    prompt = job.request_payload["prompt"]
+    assert isinstance(prompt, str)
+
+    payload = repository.get(project.id).model_dump(mode="json")
+    payload["schema_version"] = 15
+    payload["generation_jobs"][0].pop("lyrics_sha256")
+    path = repository.root / f"{project.id}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    migrated = repository.get(project.id)
+
+    assert migrated.schema_version == 17
+    assert migrated.generation_jobs[0].lyrics_sha256 == hashlib.sha256(
+        prompt.encode("utf-8")
+    ).hexdigest()
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 15
+
+
+def test_repository_migrates_v16_to_empty_lyric_translations_without_writing(
+    tmp_path: Path,
+) -> None:
+    repository = JsonProjectRepository(tmp_path / "projects")
+    service = MusicDirectorService(repository)
+    project = service.create_project(
+        CreateProjectRequest(
+            title="Legacy English lyrics",
+            inspiration="An English song saved before reading translations existed",
+            creation_mode="vocal_song",
+            vocals="vocal",
+            lyrics_language="英文",
+        )
+    )
+    payload = project.model_dump(mode="json")
+    payload["schema_version"] = 16
+    payload.pop("lyric_translations")
+    path = repository.root / f"{project.id}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    migrated = repository.get(project.id)
+
+    assert migrated.schema_version == 17
+    assert migrated.lyric_translations == []
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 16
 
 
 def test_clear_trash_removes_only_recoverable_project_records(tmp_path: Path) -> None:
@@ -173,7 +286,7 @@ def test_repository_migrates_v11_to_empty_pairwise_ledger_and_round_trips(
 
     migrated = repository.get(project.id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.take_comparisons == []
     assert migrated.generation_batches == []
     assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 11
@@ -181,7 +294,7 @@ def test_repository_migrates_v11_to_empty_pairwise_ledger_and_round_trips(
     repository.save(migrated)
     restored = repository.get(project.id)
     assert restored == migrated
-    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 14
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 17
 
 
 def test_repository_revalidates_nested_comparison_before_atomic_replace(
@@ -271,7 +384,7 @@ def test_repository_migrates_v1_project_without_claiming_model_success(tmp_path:
 
     migrated = repository.get(run.project_id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.runs[0].engine == "heuristic"
     assert migrated.runs[0].engine_version == "heuristic-v1-migrated"
     assert migrated.runs[0].outputs.sound_plan is not None
@@ -313,7 +426,7 @@ def test_repository_migrates_v2_scope_without_guessing_everything_is_score(tmp_p
 
     migrated = repository.get(project.id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.source.creation_mode == "screen_score"
     assert migrated.source.lyrics_language == "跟随创作描述"
 
@@ -352,7 +465,7 @@ def test_repository_migrates_v4_duration_contracts_without_reinterpreting_audio(
 
     migrated = repository.get(project.id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.runs[0].outputs.duration_plan is not None
     assert migrated.runs[0].outputs.duration_plan.recommended_seconds == 180
     assert migrated.generation_jobs[0].duration_mode == "validation_preview"
@@ -389,7 +502,7 @@ def test_repository_migrates_v5_without_inventing_search_or_audio_evidence(
 
     migrated = repository.get(project.id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.search_rounds == []
     assert migrated.audio_evidence == []
     migrated_run = migrated.runs[0].model_dump(mode="json")
@@ -421,7 +534,7 @@ def test_repository_migrates_v7_without_inventing_visual_analysis(tmp_path: Path
 
     migrated = repository.get(project.id)
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated.source_assets == []
     assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 7
 
@@ -459,7 +572,7 @@ def test_repository_migrates_v8_failed_trace_to_legacy_incomplete_attempt(
     migrated = repository.get(project.id)
     restored = migrated.runs[0]
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert restored.trace[-1].status == "FAILED"
     assert restored.stage_attempts[-1].status == "FAILED"
     assert restored.stage_attempts[-1].usage_completeness == "LEGACY_INCOMPLETE"
@@ -509,7 +622,7 @@ def test_repository_migrates_v9_generation_payload_hash_without_changing_authori
     migrated = repository.get(project.id)
     migrated_job = migrated.generation_jobs[0]
 
-    assert migrated.schema_version == 14
+    assert migrated.schema_version == 17
     assert migrated_job.payload_sha256 == canonical_sha256(job.request_payload)
     assert migrated_job.request_sha256 == job.request_sha256
     assert migrated_job.projection_route is None

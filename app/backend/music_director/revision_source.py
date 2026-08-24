@@ -1,10 +1,10 @@
 """Deterministic source lineage for text-only plan revisions.
 
 A DirectionRun freezes the source it was created from. Most revisions reuse
-that snapshot verbatim. A user may explicitly replace lyrics or ask the Agent
-to rewrite the current lyrics. Those are valid, auditable derivatives of a
-parent snapshot; they must not be mistaken for stale project input when music
-generation is prepared later.
+that snapshot verbatim. A user may explicitly replace lyrics, ask the Agent to
+rewrite the current lyrics, or provide a local lyric edit template. Those are
+valid, auditable derivatives of a parent snapshot; they must not be mistaken
+for stale project input when music generation is prepared later.
 """
 
 from __future__ import annotations
@@ -23,6 +23,18 @@ def source_for_user_revision(
             update={
                 "lyrics_seed": basis.replacement_lyrics,
                 "lyrics_fidelity": "preserve_exact",
+                "creation_mode": "vocal_song",
+                "vocals": "vocal",
+            }
+        )
+    if basis.lyrics_edit_template is not None:
+        # The template is an Agent instruction surface, not provider lyric
+        # material. Let the revised SongPlan become the later generation source
+        # after the Agent resolves its quoted edit slots.
+        return source.model_copy(
+            update={
+                "lyrics_seed": None,
+                "lyrics_fidelity": "preserve_meaning",
                 "creation_mode": "vocal_song",
                 "vocals": "vocal",
             }

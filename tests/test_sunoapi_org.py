@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from app.backend.music_director.director import HeuristicMusicEngine
+from app.backend.music_director.generation import GenerationPreflightError
 from app.backend.music_director.generation_projection import compile_generation_projection
 from app.backend.music_director.models import CreateProjectRequest, CreativeProject
 from app.backend.music_director.sunoapi_adapter import (
@@ -19,7 +20,9 @@ from app.backend.music_director.sunoapi_adapter import (
     SunoApiRecoveryRequiredError,
 )
 from app.backend.music_director.sunoapi_generation import (
+    SUNOAPI_NEGATIVE_TAGS_LIMIT,
     SUNOAPI_STYLE_LIMIT,
+    _pack_complete_semantic_units,
     compile_sunoapi_generation_preflight_from_intent,
 )
 
@@ -52,11 +55,15 @@ def _success_record(status: str = "SUCCESS") -> dict[str, object]:
                     "id": "song-a",
                     "audioUrl": "https://cdn.sunoapi.org/song-a.mp3",
                     "duration": 181.25,
+                    "prompt": _payload()["prompt"],
+                    "tags": "Mandopop, intimate vocal",
                 },
                 {
                     "id": "song-b",
                     "audioUrl": "https://cdn.sunoapi.org/song-b.mp3",
                     "duration": 183.5,
+                    "prompt": _payload()["prompt"],
+                    "tags": "Mandopop, intimate vocal",
                 },
             ],
         },
@@ -124,8 +131,75 @@ def test_one_submission_polls_and_preserves_both_paid_outputs() -> None:
     assert result.task_id == "task-123"
     assert [track.song_id for track in result.tracks] == ["song-a", "song-b"]
     assert [track.provider_duration_ms for track in result.tracks] == [181_250, 183_500]
+    assert [track.provider_prompt for track in result.tracks] == [
+        _payload()["prompt"],
+        _payload()["prompt"],
+    ]
     assert all(track.audio_bytes.startswith(b"ID3") for track in result.tracks)
     assert result.callback_delivery_used is False
+
+
+def test_timestamped_lyrics_reads_existing_output_without_generation() -> None:
+    observed: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        assert request.headers["authorization"] == f"Bearer {API_KEY}"
+        assert request.url.path == "/api/v1/generate/get-timestamped-lyrics"
+        assert request.method == "POST"
+        assert request.read() == b'{"taskId":"task-123","audioId":"song-a"}'
+        return httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "msg": "success",
+                "data": {
+                    "alignedWords": [
+                        {"word": "雨停了", "startS": 1.2, "endS": 2.0, "success": True},
+                        {"word": "灯还亮着", "startS": 2.1, "endS": 3.4, "success": True},
+                    ],
+                    "hootCer": 0.25,
+                },
+            },
+        )
+
+    evidence = asyncio.run(
+        SunoApiAdapter(
+            credential_reader=lambda: API_KEY,
+            transport=httpx.MockTransport(handler),
+        ).get_timestamped_lyrics("task-123", "song-a")
+    )
+
+    assert len(observed) == 1
+    assert evidence.task_id == "task-123"
+    assert evidence.audio_id == "song-a"
+    assert [segment.text for segment in evidence.segments] == ["雨停了", "灯还亮着"]
+    assert evidence.provider_alignment_value == 0.25
+    assert len(evidence.response_sha256) == 64
+
+
+def test_recorded_track_prompt_falls_back_to_task_param_echo() -> None:
+    expected_prompt = str(_payload()["prompt"])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        record = _success_record()
+        record["param"] = {"prompt": expected_prompt}
+        for track in record["response"]["sunoData"]:
+            track.pop("prompt")
+        return httpx.Response(200, json={"code": 200, "data": record})
+
+    tracks = asyncio.run(
+        SunoApiAdapter(
+            credential_reader=lambda: API_KEY,
+            transport=httpx.MockTransport(handler),
+            poll_interval_seconds=0,
+        ).get_recorded_tracks("task-123")
+    )
+
+    assert [track.provider_prompt for track in tracks] == [
+        expected_prompt,
+        expected_prompt,
+    ]
 
 
 def test_callback_exception_does_not_override_complete_polled_pair() -> None:
@@ -347,10 +421,11 @@ def test_projection_is_zero_network_agent_selected_and_strict_lyrics() -> None:
 
     projection = preview.projection
     assert projection.provider == "sunoapi_org"
-    assert projection.model_id == "V5"
+    assert projection.model_id == "V5_5"
     assert projection.route == "sunoapi_org.custom_vocal"
     assert projection.payload["customMode"] is True
     assert projection.payload["instrumental"] is False
+    assert projection.payload["duration"] == 90
     assert projection.payload["callBackUrl"] == SUNOAPI_POLLING_CALLBACK_URL
     assert "男：" not in projection.payload["prompt"]
     assert "女：" not in projection.payload["prompt"]
@@ -364,7 +439,14 @@ def test_projection_is_zero_network_agent_selected_and_strict_lyrics() -> None:
     )
     assert role_coverage.status == "APPROXIMATE"
     assert role_coverage.provider_paths == ("style",)
-    assert projection.duration_contract == "provider_inferred_target"
+    assert projection.duration_contract == "exact_requested"
+    duration_coverage = next(
+        item
+        for item in projection.intent_coverage
+        if item.intent_path == "target_duration_ms"
+    )
+    assert duration_coverage.status == "DIRECT"
+    assert duration_coverage.provider_paths == ("duration",)
     assert projection.billing.max_generation_requests == 1
     assert "two songs" in projection.billing.quota_statement
     assert "task polling" in projection.billing.boundary
@@ -373,6 +455,83 @@ def test_projection_is_zero_network_agent_selected_and_strict_lyrics() -> None:
     assert projection.external_requests == 0
     assert projection.repository_writes == 0
     assert projection.credential_reads == 0
+
+
+def test_new_projection_rejects_an_explicit_older_suno_model_locally() -> None:
+    request = CreateProjectRequest(
+        title="Latest Model Boundary",
+        inspiration="写一首从安静到明亮的原创中文人声歌",
+        creation_mode="vocal_song",
+        intent="原创中文人声歌曲",
+        target_duration_seconds=180,
+        vocals="vocal",
+        lyrics_language="中文",
+    )
+    run = HeuristicMusicEngine().direct(
+        "project-latest-model",
+        request,
+        run_id="run-latest-model",
+        source_revision=1,
+    )
+    project = CreativeProject(
+        id="project-latest-model",
+        revision=1,
+        created_at=NOW,
+        updated_at=NOW,
+        source=request,
+        runs=[run],
+        selected_run_id=run.id,
+    )
+
+    with pytest.raises(GenerationPreflightError) as failure:
+        compile_generation_projection(
+            project=project,
+            run=run,
+            adapter="sunoapi_org",
+            model_id="V5",
+            duration_ms=180_000,
+            now=NOW,
+        )
+
+    assert failure.value.code == "SUNOAPI_NEW_GENERATION_REQUIRES_V5_5"
+
+
+def test_v55_duration_outside_documented_window_is_rejected_before_submission() -> None:
+    request = CreateProjectRequest(
+        title="Too Long For V55",
+        inspiration="写一首完整的原创中文人声歌",
+        creation_mode="vocal_song",
+        intent="原创中文人声歌曲",
+        target_duration_seconds=361,
+        vocals="vocal",
+        lyrics_language="中文",
+    )
+    run = HeuristicMusicEngine().direct(
+        "project-v55-duration",
+        request,
+        run_id="run-v55-duration",
+        source_revision=1,
+    )
+    project = CreativeProject(
+        id="project-v55-duration",
+        revision=1,
+        created_at=NOW,
+        updated_at=NOW,
+        source=request,
+        runs=[run],
+        selected_run_id=run.id,
+    )
+
+    with pytest.raises(GenerationPreflightError) as failure:
+        compile_generation_projection(
+            project=project,
+            run=run,
+            adapter="sunoapi_org",
+            duration_ms=361_000,
+            now=NOW,
+        )
+
+    assert failure.value.code == "SUNOAPI_DURATION_UNSUPPORTED"
 
 
 def test_long_multisection_intent_is_compressed_with_visible_loss_evidence() -> None:
@@ -418,7 +577,21 @@ def test_long_multisection_intent_is_compressed_with_visible_loss_evidence() -> 
         )
         for section in preview.intent.sections
     )
-    expanded_intent = preview.intent.model_copy(update={"sections": expanded_sections})
+    verbose_identity = preview.intent.identity.model_copy(
+        update={
+            "genre": (
+                "Intimate acoustic-led vocal songwriting with restrained textural "
+                "expansion — arrangements serve the ache, not a style brand)"
+            ),
+            "instrumentation": tuple(
+                f"{value} with a long explanatory production rationale that remains in the frozen intent"
+                for value in preview.intent.identity.instrumentation
+            ),
+        }
+    )
+    expanded_intent = preview.intent.model_copy(
+        update={"sections": expanded_sections, "identity": verbose_identity}
+    )
 
     compiled = compile_sunoapi_generation_preflight_from_intent(
         intent=expanded_intent,
@@ -428,7 +601,17 @@ def test_long_multisection_intent_is_compressed_with_visible_loss_evidence() -> 
     )
 
     assert len(str(compiled.payload["style"])) <= SUNOAPI_STYLE_LIMIT
+    assert "not a style brand" not in str(compiled.payload["style"])
     assert compiled.projection_loss.passed is True
+    identity_items = {
+        item.intent_path: item
+        for item in compiled.intent_coverage
+        if item.intent_path in {"identity.genre", "identity.instrumentation"}
+    }
+    assert identity_items["identity.genre"].status == "APPROXIMATE"
+    assert identity_items["identity.instrumentation"].status == "APPROXIMATE"
+    assert identity_items["identity.genre"].budget_outcome == "compressed"
+    assert identity_items["identity.instrumentation"].budget_outcome == "compressed"
     action_items = [
         item
         for item in compiled.intent_coverage
@@ -442,3 +625,84 @@ def test_long_multisection_intent_is_compressed_with_visible_loss_evidence() -> 
     assert set(compiled.projection_loss.compressed_paths).issuperset(
         item.intent_path for item in action_items if item.status == "APPROXIMATE"
     )
+
+
+def test_sunoapi_negative_tags_are_bounded_and_auditable() -> None:
+    """A provider field overflow must never reach a paid Suno submission."""
+
+    request = CreateProjectRequest(
+        title="Avoidance Boundary",
+        inspiration="写一首有清楚叙事和克制动态的原创中文歌曲",
+        creation_mode="vocal_song",
+        intent="原创中文人声歌曲",
+        target_duration_seconds=180,
+        vocals="vocal",
+        lyrics_language="中文",
+    )
+    run = HeuristicMusicEngine().direct(
+        "project-negative-tags",
+        request,
+        run_id="run-negative-tags",
+        source_revision=1,
+    )
+    project = CreativeProject(
+        id="project-negative-tags",
+        revision=1,
+        created_at=NOW,
+        updated_at=NOW,
+        source=request,
+        runs=[run],
+        selected_run_id=run.id,
+    )
+    preview = compile_generation_projection(
+        project=project,
+        run=run,
+        adapter="sunoapi_org",
+        duration_ms=180_000,
+        now=NOW,
+    )
+    expanded = preview.intent.model_copy(
+        update={
+            "prohibited": (
+                "不要模仿任何具名艺术家或复制任何既有歌曲",
+                "不要克隆真实人物声音",
+                "不要把人声标签写进歌词正文",
+                *(f"不要使用第 {index} 个重复而冗长的制作套路" for index in range(1, 80)),
+            )
+        }
+    )
+
+    compiled = compile_sunoapi_generation_preflight_from_intent(
+        intent=expanded,
+        title=request.title,
+        creation_mode=request.creation_mode,
+        now=NOW,
+    )
+
+    negative_tags = str(compiled.payload["negativeTags"])
+    assert len(negative_tags) <= SUNOAPI_NEGATIVE_TAGS_LIMIT
+    assert "no imitation or copying of named artists, works, or real voices" in negative_tags
+    assert "do not sing speaker or role labels as lyrics" in negative_tags
+    prohibition = next(
+        item
+        for item in compiled.intent_coverage
+        if item.intent_path == "intent.prohibited"
+    )
+    assert prohibition.status == "APPROXIMATE"
+    assert prohibition.budget_outcome == "compressed"
+    assert "intent.prohibited" in compiled.projection_loss.compressed_paths
+    assert "…" not in negative_tags
+
+
+def test_sunoapi_budget_packs_whole_source_units_without_substrings() -> None:
+    first = "At bar 41, first violins enter with a rising countermelody"
+    second = "Dynamic ceiling is mf"
+
+    packed = _pack_complete_semantic_units(
+        (first, second),
+        max_characters=len(second),
+    )
+
+    assert packed == second
+    assert _pack_complete_semantic_units((first,), max_characters=12) == ""
+    assert "At bar" not in packed

@@ -11,6 +11,34 @@ from uuid import uuid4
 
 MAX_AUDIO_BYTES = 100 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+PROVIDER_AUDIO_FORMATS = {
+    "MP3": {
+        "suffix": ".mp3",
+        "mime_type": "audio/mpeg",
+        "declared_mime_types": {"audio/mpeg", "audio/mp3"},
+    },
+    "WAV": {
+        "suffix": ".wav",
+        "mime_type": "audio/wav",
+        "declared_mime_types": {
+            "audio/wav",
+            "audio/wave",
+            "audio/x-wav",
+            "audio/vnd.wave",
+        },
+    },
+    "FLAC": {
+        "suffix": ".flac",
+        "mime_type": "audio/flac",
+        "declared_mime_types": {"audio/flac", "audio/x-flac"},
+    },
+}
+GENERIC_BINARY_MIME_TYPES = {
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/download",
+    "application/x-download",
+}
 
 
 class AudioAssetError(ValueError):
@@ -56,16 +84,19 @@ class AudioAssetStore:
         content: bytes,
         *,
         expected_duration_seconds: float,
+        declared_content_type: str | None = None,
     ) -> dict:
         """Persist an Eleven Music response only after codec and duration checks pass."""
 
-        return self._store_provider_generated_mp3(
+        return self.store_generated_provider_audio(
             project_id,
             take_id,
             content,
             provider_slug="eleven-music",
+            expected_codecs=("MP3",),
             expected_sample_rate_hz=48_000,
             expected_duration_seconds=expected_duration_seconds,
+            declared_content_type=declared_content_type,
         )
 
     def store_generated_minimax_mp3(
@@ -73,6 +104,8 @@ class AudioAssetStore:
         project_id: str,
         take_id: str,
         content: bytes,
+        *,
+        declared_content_type: str | None = None,
     ) -> dict:
         """Persist MiniMax output after MP3/44.1 kHz and disk round-trip checks.
 
@@ -80,13 +113,15 @@ class AudioAssetStore:
         creative target must not be used as a physical-duration rejection gate.
         """
 
-        return self._store_provider_generated_mp3(
+        return self.store_generated_provider_audio(
             project_id,
             take_id,
             content,
             provider_slug="minimax-music",
+            expected_codecs=("MP3",),
             expected_sample_rate_hz=44_100,
             expected_duration_seconds=None,
+            declared_content_type=declared_content_type,
         )
 
     def store_generated_provider_mp3(
@@ -98,56 +133,106 @@ class AudioAssetStore:
         provider_slug: str,
         expected_sample_rate_hz: int | None,
         expected_duration_seconds: float | None,
+        declared_content_type: str | None = None,
     ) -> dict:
         """Persist a declared MP3 route without inventing undocumented constraints."""
 
-        return self._store_provider_generated_mp3(
+        return self.store_generated_provider_audio(
             project_id,
             take_id,
             content,
             provider_slug=provider_slug,
+            expected_codecs=("MP3",),
             expected_sample_rate_hz=expected_sample_rate_hz,
             expected_duration_seconds=expected_duration_seconds,
+            declared_content_type=declared_content_type,
         )
 
-    def _store_provider_generated_mp3(
+    def store_generated_provider_audio(
         self,
         project_id: str,
         take_id: str,
         content: bytes,
         *,
         provider_slug: str,
+        expected_codecs: tuple[str, ...] = ("MP3", "WAV", "FLAC"),
         expected_sample_rate_hz: int | None,
         expected_duration_seconds: float | None,
+        declared_content_type: str | None = None,
     ) -> dict:
+        """Persist original Provider bytes after codec, header, and duration checks.
+
+        The destination extension and MIME type are derived from the inspected
+        bytes, never from a remote filename or untrusted response header.  This
+        preserves Provider MP3/WAV/FLAC originals without local transcoding.
+        """
+
         if not content:
             raise AudioAssetError("generated audio response is empty")
         if len(content) > MAX_AUDIO_BYTES:
             raise AudioAssetError("generated audio exceeds 100 MB")
         inspection = self._inspect(content)
-        if inspection is None or inspection["codec"] != "MP3":
-            raise AudioAssetError("generated response is not a readable MP3")
+        if inspection is None:
+            raise AudioAssetError("generated response is not readable audio")
+        codec = str(inspection["codec"]).upper()
+        format_contract = PROVIDER_AUDIO_FORMATS.get(codec)
+        if format_contract is None:
+            raise AudioAssetError(
+                "generated response must be Provider-original MP3, WAV, or FLAC"
+            )
+        normalized_expected = tuple(
+            dict.fromkeys(str(value).strip().upper() for value in expected_codecs)
+        )
+        if not normalized_expected or any(
+            value not in PROVIDER_AUDIO_FORMATS for value in normalized_expected
+        ):
+            raise AudioAssetError("generated audio codec contract is invalid")
+        if codec not in normalized_expected:
+            expected_label = ", ".join(normalized_expected)
+            raise AudioAssetError(
+                f"generated response codec is {codec}, expected {expected_label}"
+            )
+        normalized_content_type = (
+            declared_content_type.split(";", 1)[0].strip().lower()
+            if declared_content_type
+            else ""
+        )
+        # Some Provider CDNs deliberately serve signed downloads with a generic
+        # binary MIME type.  Accept those generic declarations because the
+        # physical codec is still inspected below; continue rejecting a
+        # contradictory audio MIME such as audio/mpeg for physical WAV bytes.
+        if (
+            normalized_content_type
+            and normalized_content_type not in GENERIC_BINARY_MIME_TYPES
+        ):
+            allowed_mime_types = format_contract["declared_mime_types"]
+            if normalized_content_type not in allowed_mime_types:
+                raise AudioAssetError(
+                    "generated response Content-Type does not match its physical codec"
+                )
         if (
             expected_sample_rate_hz is not None
             and inspection["sample_rate_hz"] != expected_sample_rate_hz
         ):
             raise AudioAssetError(
-                f"generated MP3 sample rate is not {expected_sample_rate_hz / 1000:g} kHz"
+                f"generated audio sample rate is not {expected_sample_rate_hz / 1000:g} kHz"
             )
         if expected_duration_seconds is not None:
             tolerance = max(3.0, expected_duration_seconds * 0.15)
             if abs(inspection["duration_seconds"] - expected_duration_seconds) > tolerance:
                 raise AudioAssetError(
-                    "generated MP3 duration is outside the authorized tolerance"
+                    "generated audio duration is outside the authorized tolerance"
                 )
+        suffix = str(format_contract["suffix"])
+        mime_type = str(format_contract["mime_type"])
         return self._store_verified(
             project_id,
             take_id,
-            f"{provider_slug}-{take_id}.mp3",
+            f"{provider_slug}-{take_id}{suffix}",
             content,
-            suffix=".mp3",
+            suffix=suffix,
             inspection=inspection,
-            mime_type="audio/mpeg",
+            mime_type=mime_type,
         )
 
     def quarantine(self, project_id: str, job_id: str, content: bytes) -> str | None:
@@ -159,7 +244,14 @@ class AudioAssetStore:
         if self.root not in quarantine_dir.parents:
             return None
         quarantine_dir.mkdir(parents=True, exist_ok=True)
-        destination = quarantine_dir / f"{job_id}.mp3"
+        inspection = self._inspect(content)
+        format_contract = (
+            PROVIDER_AUDIO_FORMATS.get(str(inspection["codec"]).upper())
+            if inspection is not None
+            else None
+        )
+        suffix = str(format_contract["suffix"]) if format_contract else ".bin"
+        destination = quarantine_dir / f"{job_id}{suffix}"
         temporary = quarantine_dir / f".{job_id}.{uuid4().hex}.part"
         try:
             with temporary.open("wb") as handle:
@@ -182,12 +274,19 @@ class AudioAssetStore:
 
         if Path(project_id).name != project_id or Path(job_id).name != job_id:
             raise AudioAssetUnavailableError("quarantined audio asset is unavailable")
-        expected = Path("_quarantine") / project_id / f"{job_id}.mp3"
         relative = Path(relative_path)
+        expected_parent = Path("_quarantine") / project_id
+        expected_names = {
+            f"{job_id}.mp3",
+            f"{job_id}.wav",
+            f"{job_id}.flac",
+            f"{job_id}.bin",
+        }
         if (
             relative.is_absolute()
             or ".." in relative.parts
-            or relative.parts != expected.parts
+            or relative.parent != expected_parent
+            or relative.name not in expected_names
         ):
             raise AudioAssetUnavailableError("quarantined audio asset is unavailable")
         try:
@@ -278,7 +377,12 @@ class AudioAssetStore:
             if length is None or length <= 0:
                 return None
             codec_name = type(parsed).__name__.upper()
-            codec = "MP3" if codec_name == "MP3" else codec_name
+            codec = {
+                "MP3": "MP3",
+                "WAVE": "WAV",
+                "FLAC": "FLAC",
+                "MP4": "M4A",
+            }.get(codec_name, "OGG" if codec_name.startswith("OGG") else codec_name)
             return {
                 "duration_seconds": float(length),
                 "codec": codec,

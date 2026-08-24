@@ -220,6 +220,7 @@ class OpenAIAgentEngine:
             or request.vocals == "vocal"
             or request.lyrics_seed
             or request.vocal_direction
+            or request.vocal_preference != "agent_decides"
         )
 
     @classmethod
@@ -327,7 +328,7 @@ class OpenAIAgentEngine:
             if self.vocal_status(request) != "forbidden":
                 compilation_instructions[0:0] = [
                     self._songwriter_instructions(request.lyrics_language),
-                    self._vocal_instructions(),
+                    self._vocal_instructions(request.vocal_preference),
                 ]
             specs: list[
                 tuple[str, str, type[Any], Callable[[DirectionOutputs], str]]
@@ -449,7 +450,7 @@ class OpenAIAgentEngine:
                 specs.append(
                     (
                         "Vocal Designer",
-                        self._vocal_instructions(),
+                        self._vocal_instructions(request.vocal_preference),
                         VocalDesign,
                         lambda outputs: self._context_prompt(
                             request,
@@ -540,10 +541,16 @@ class OpenAIAgentEngine:
             dict,
         )
         user_revision_contract = revision_context.get("user_plan_refinement")
+        user_local_lyric_edit = (
+            isinstance(user_revision_contract, dict)
+            and user_revision_contract.get("scope") == "lyrics"
+            and bool(user_revision_contract.get("lyrics_edit_template"))
+        )
         user_requested_lyric_rewrite = (
             isinstance(user_revision_contract, dict)
             and user_revision_contract.get("scope") == "lyrics"
             and not user_revision_contract.get("replacement_lyrics")
+            and not user_local_lyric_edit
         )
         specs.append(
             (
@@ -599,6 +606,16 @@ class OpenAIAgentEngine:
                     "replacement for your stage while preserving the frozen baseline outside the requested "
                     "scope. Treat the user_plan_refinement as the primary change contract. If it contains "
                     "replacement_lyrics, preserve those lines exactly in order and do not sing labels or notes. "
+                    + (
+                        "If it contains lyrics_edit_template, treat each standalone quoted line such as "
+                        "‘这段歌词改成英文’ as an instruction slot, never as sung text. Compare the template "
+                        "with the frozen baseline: the lines omitted around that slot are the local material to "
+                        "rewrite. Preserve every unquoted lyric line, section, and order exactly; replace only "
+                        "the quoted slots with one or more singable lines that satisfy the quoted instruction. "
+                        "Never emit quotation marks, edit instructions, or section labels as lyrics. "
+                        if user_local_lyric_edit
+                        else ""
+                    )
                     + (
                         "This is an Agent-authored lyric rewrite: the Music Compiler MUST replace material "
                         "sung lyric lines in song_plan rather than copying the baseline lyrics verbatim. "
@@ -2532,6 +2549,28 @@ class OpenAIAgentEngine:
                         "events into facts."
                     ),
                 },
+                "creative_priority_contract": {
+                    "priority_order": [
+                        "current project hard constraints and explicit user facts",
+                        "current project selected style cues and supplied creative material",
+                        "compatible cross-project listening preferences",
+                        "system exploration suggestions",
+                    ],
+                    "selected_style_cues": (
+                        "Every selected style cue is a current-project creative anchor, not a decorative label. "
+                        "Translate each cue into audible choices in music_dna such as groove, harmonic language, "
+                        "instrument roles, texture, dynamic behavior, or an explicit avoidance."
+                    ),
+                    "conflict_policy": (
+                        "Creation mode, rights, supplied lyrics, and explicit current-project instructions prevail. "
+                        "When a style cue conflicts with one of them, adapt the cue to a compatible audible mechanism; "
+                        "do not silently ignore it or replace it with a generic house style."
+                    ),
+                    "personal_taste_boundary": (
+                        "Cross-project taste evidence may refine a compatible decision only. It must not introduce a "
+                        "fixed instrument, Hook, chorus, bridge, or dynamic template merely because it worked in another project."
+                    ),
+                },
             },
             ensure_ascii=False,
             indent=2,
@@ -2609,6 +2648,12 @@ class OpenAIAgentEngine:
                 "approved_upstream_outputs": (
                     "The completed Understanding & Direction result. Preserve its valid creative decisions unless "
                     "the original user requirements explicitly require otherwise."
+                ),
+                "creative_priority": (
+                    "Selected style cues in user_requirements are current-project creative anchors and outrank "
+                    "cross-project taste preferences or system suggestions. Preserve their audible groove, harmonic, "
+                    "instrumental, textural, dynamic, or avoidance mechanisms throughout arrangement and sound design. "
+                    "Do not add piano, a Hook, a chorus/bridge form, or a standard rise-and-release arc solely from memory."
                 ),
                 "omitted_duplicate_context": [
                     "creative_work_order",
@@ -2879,7 +2924,8 @@ class OpenAIAgentEngine:
             "it sounds artistic; poetic writing is not inherently better than plain speech or direct expression. "
             "Calibrate directness, imagery_density, colloquiality, and rhyme_priority from 0 to 1, give a non-empty "
             "evidence-based rationale, and state how the hook should communicate. Then make the vocabulary, sentence "
-            f"shape, imagery, rhyme, and hook follow that decision. Draft complete, singable lyrics in {language}, "
+            f"shape, imagery, rhyme, and hook follow that decision. Draft complete, singable lyrics in {language}. "
+            "If the project fixes 中文, 英文, or 中英文, obey it exactly; 中英文 must use intentional language switches rather than accidental mixed diction. "
             "including a clear hook, section order, section purpose, vocal delivery, melodic strategy, lyrical arc, and "
             "avoid-list. Keep lines breathable at the selected BPM and vary density by section instead of packing prose "
             "into every bar. Every section must explicitly set role and section_type. Verse, pre-chorus, chorus, and bridge "
@@ -2897,13 +2943,18 @@ class OpenAIAgentEngine:
         )
 
     @staticmethod
-    def _vocal_instructions() -> str:
+    def _vocal_instructions(preference: str = "agent_decides") -> str:
+        preference_rule = {
+            "male_lead": "The user chose a male lead-vocal target. Design an original male lead character without naming, cloning, or imitating any real singer.",
+            "female_lead": "The user chose a female lead-vocal target. Design an original female lead character without naming, cloning, or imitating any real singer.",
+            "duet": "The user chose a male/female duet target. Design conversational alternation and convergence as performance metadata, never as sung 男/女 labels.",
+        }.get(preference, "The user left lead-vocal identity open; choose only what serves the work.")
         return (
             "You are a Vocal Designer. Specify role, character, vocal range, delivery, harmony, processing, pronunciation, "
             "and avoid-list in performance terms. Map register, breath, attack, sustained-note strategy, consonant "
             "density, and harmony entry/exit to the song's section energy. If source lyrics contain 男/女 or "
             "Male/Female line labels, treat them as performance metadata and never as sung words. Do not identify, "
-            "clone, or imitate a real singer's voice. This is a "
+            f"clone, or imitate a real singer's voice. {preference_rule} This is a "
             "text performance plan, not generated singing and not evidence that audio was heard."
         )
 

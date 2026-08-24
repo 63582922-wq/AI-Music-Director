@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from .generation_reconciliation import GenerationReconciliationRecord
+from .lyrics_contract import lyric_edit_directives
 from .take_comparison import TakeComparisonEvidence
 from .take_feedback import TakeFeedbackJointRevisionBasis, TakeFeedbackSelection
 
@@ -41,6 +42,12 @@ CreationMode = Literal[
     "experimental_sound",
 ]
 VocalMode = Literal["instrumental", "vocal", "undecided"]
+VocalPreference = Literal[
+    "agent_decides",
+    "male_lead",
+    "female_lead",
+    "duet",
+]
 VocalDecision = Literal["required", "forbidden", "undecided"]
 LyricsFidelity = Literal[
     "preserve_exact",
@@ -264,12 +271,18 @@ class CreateProjectRequest(StrictModel):
     # positive duration.
     target_duration_seconds: int = Field(default=180, ge=1)
     vocals: VocalMode = "undecided"
-    lyrics_language: str = Field(default="跟随创作描述", min_length=1, max_length=40)
+    # These are expressed as stable product choices for new work. Historical
+    # snapshots remain readable because their free-form strings are preserved.
+    lyrics_language: str = Field(default="由 Agent 决定", min_length=1, max_length=40)
     lyrics_seed: str | None = None
     # New projects default to semantic preservation. Historical snapshots that
     # omit this field remain readable and retain their frozen work orders/runs.
     lyrics_fidelity: LyricsFidelity = "preserve_meaning"
     vocal_direction: str | None = None
+    vocal_preference: VocalPreference = "agent_decides"
+    # Provider-scoped saved voice. The actual provider identity is resolved
+    # from the voice library; it is never accepted from the browser.
+    voice_profile_id: str | None = Field(default=None, max_length=120)
     reference_notes: str | None = None
 
     @field_validator("keywords")
@@ -298,6 +311,13 @@ class CreateProjectRequest(StrictModel):
             raise ValueError("vocal_song cannot be marked instrumental")
         if self.creation_mode == "instrumental_music" and self.vocals == "vocal":
             raise ValueError("instrumental_music cannot be marked vocal")
+        if (
+            self.creation_mode == "instrumental_music"
+            and self.vocal_preference != "agent_decides"
+        ):
+            raise ValueError("instrumental_music cannot request a lead-vocal preference")
+        if self.vocals == "instrumental" and self.vocal_preference != "agent_decides":
+            raise ValueError("instrumental work cannot request a lead-vocal preference")
         return self
 
 
@@ -361,6 +381,7 @@ class UserRevisionPreflightRequest(StrictModel):
     instruction: str = Field(min_length=3, max_length=5_000)
     section_names: list[str] = Field(default_factory=list, max_length=12)
     replacement_lyrics: str | None = Field(default=None, min_length=3, max_length=30_000)
+    lyrics_edit_template: str | None = Field(default=None, min_length=3, max_length=30_000)
     model: str | None = Field(default=None, min_length=1, max_length=120)
     max_total_tokens: int | None = Field(default=None, ge=1000, le=2_000_000)
 
@@ -382,6 +403,17 @@ class UserRevisionPreflightRequest(StrictModel):
             raise ValueError("replacement_lyrics must contain at least 3 non-space characters")
         return normalized
 
+    @field_validator("lyrics_edit_template")
+    @classmethod
+    def normalized_lyrics_edit_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError("lyrics_edit_template must contain at least 3 non-space characters")
+        lyric_edit_directives(normalized)
+        return normalized
+
     @field_validator("section_names")
     @classmethod
     def unique_section_names(cls, value: list[str]) -> list[str]:
@@ -400,6 +432,10 @@ class UserRevisionPreflightRequest(StrictModel):
             raise ValueError("section_names are only valid for arrangement refinement")
         if self.scope != "lyrics" and self.replacement_lyrics is not None:
             raise ValueError("replacement_lyrics are only valid for lyrics refinement")
+        if self.scope != "lyrics" and self.lyrics_edit_template is not None:
+            raise ValueError("lyrics_edit_template is only valid for lyrics refinement")
+        if self.replacement_lyrics is not None and self.lyrics_edit_template is not None:
+            raise ValueError("replacement_lyrics and lyrics_edit_template are mutually exclusive")
         return self
 
 
@@ -573,6 +609,137 @@ class DeterministicAudioAnalysis(StrictModel):
     )
     analyzed_at: datetime
     evidence_boundary: str = Field(min_length=3, max_length=1200)
+
+
+class AudioQcIssueRecord(StrictModel):
+    code: str = Field(min_length=3, max_length=120)
+    severity: Literal["INFO", "ATTENTION"]
+    message: str = Field(min_length=3, max_length=600)
+    observed: float | int | str | None = None
+    threshold: float | int | str | None = None
+
+
+class AudioQcTechnicalMetrics(StrictModel):
+    """Measured delivery properties; never an aesthetic or rights score."""
+
+    codec: str = Field(min_length=1, max_length=80)
+    container: str | None = Field(default=None, max_length=120)
+    duration_seconds: float = Field(gt=0)
+    sample_rate_hz: int = Field(gt=0)
+    bit_depth: int | None = Field(default=None, gt=0, le=64)
+    bitrate_bps: int | None = Field(default=None, gt=0)
+    channels: int = Field(ge=1, le=32)
+    channel_layout: str | None = Field(default=None, max_length=120)
+    integrated_lufs: float | None = None
+    loudness_range_lu: float | None = Field(default=None, ge=0)
+    true_peak_dbtp: float | None = None
+    sample_peak_dbfs: float | None = None
+    decoded_sample_count: int | None = Field(default=None, ge=0)
+    clipped_sample_count: int | None = Field(default=None, ge=0)
+    clipped_sample_fraction: float | None = Field(default=None, ge=0, le=1)
+    leading_silence_seconds: float | None = Field(default=None, ge=0)
+    trailing_silence_seconds: float | None = Field(default=None, ge=0)
+    spectral_rolloff_hz_p50: float | None = Field(default=None, ge=0)
+    spectral_rolloff_hz_p95: float | None = Field(default=None, ge=0)
+    spectral_bandwidth_proxy_hz: float | None = Field(default=None, ge=0)
+    spectral_bandwidth_method: Literal[
+        "p95_of_framewise_85pct_energy_rolloff"
+    ] = "p95_of_framewise_85pct_energy_rolloff"
+
+
+class AudioQcReport(StrictModel):
+    """Checksum-bound local release-delivery evidence for one stored Take."""
+
+    version: Literal["audio-qc-v2"] = "audio-qc-v2"
+    level: Literal[
+        "FILE_INTACT",
+        "TECHNICAL_ATTENTION",
+        "RELEASE_CANDIDATE",
+    ]
+    file_name: str = Field(min_length=1, max_length=500)
+    file_size_bytes: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    metrics: AudioQcTechnicalMetrics
+    issues: list[AudioQcIssueRecord] = Field(default_factory=list, max_length=32)
+    analyzed_at: datetime
+    analysis_errors: list[str] = Field(default_factory=list, max_length=8)
+    evidence_boundary: str = Field(min_length=3, max_length=1600)
+
+
+class SunoTimestampedLyricSegment(StrictModel):
+    """One provider-returned sung-text segment with its observed time range."""
+
+    text: str = Field(min_length=1, max_length=500)
+    start_seconds: float = Field(ge=0)
+    end_seconds: float = Field(ge=0)
+    alignment_succeeded: bool
+
+    @model_validator(mode="after")
+    def time_range_is_ordered(self) -> "SunoTimestampedLyricSegment":
+        if self.end_seconds < self.start_seconds:
+            raise ValueError("timestamped lyric segment ends before it starts")
+        return self
+
+
+class SunoLyricsFidelityReport(StrictModel):
+    """Evidence that compares frozen submitted lyrics with one Suno Take.
+
+    This report is deliberately separate from physical-file verification and
+    from aesthetic review.  It can prove omissions, extra repetitions and
+    ordering differences in provider-returned timestamped lyrics; it cannot
+    prove pronunciation, pitch, emotion, voice identity or musical quality.
+    """
+
+    version: Literal["suno-lyrics-fidelity-v1"] = "suno-lyrics-fidelity-v1"
+    status: Literal["MATCHED", "DEVIATED", "UNAVAILABLE"]
+    provider: Literal["sunoapi_org"] = "sunoapi_org"
+    provider_task_id: str = Field(min_length=1, max_length=240)
+    provider_audio_id: str = Field(min_length=1, max_length=240)
+    requested_lyrics_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    provider_prompt_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    provider_prompt_matches_request: bool | None = None
+    requested_line_count: int = Field(ge=0, le=2000)
+    actual_segment_count: int = Field(ge=0, le=2000)
+    ordered_match_count: int = Field(ge=0, le=2000)
+    ordered_coverage_ratio: float = Field(ge=0, le=1)
+    missing_occurrence_count: int = Field(ge=0, le=2000)
+    extra_occurrence_count: int = Field(ge=0, le=2000)
+    reordered_occurrence_count: int = Field(ge=0, le=2000)
+    actual_segments: list[SunoTimestampedLyricSegment] = Field(
+        default_factory=list,
+        max_length=2000,
+    )
+    provider_alignment_value: float | None = None
+    provider_response_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    issues: list[str] = Field(default_factory=list, max_length=16)
+    checked_at: datetime
+    evidence_boundary: str = Field(min_length=3, max_length=1600)
+
+    @model_validator(mode="after")
+    def evidence_shape_matches_status(self) -> "SunoLyricsFidelityReport":
+        if self.actual_segment_count != len(self.actual_segments):
+            raise ValueError("timestamped lyric segment count does not match evidence")
+        if self.ordered_match_count > self.requested_line_count:
+            raise ValueError("ordered lyric matches exceed the compared sequences")
+        if self.status == "MATCHED":
+            if self.provider_prompt_matches_request is not True:
+                raise ValueError("matched lyrics require matching provider prompt evidence")
+            if (
+                self.requested_line_count == 0
+                or self.actual_segment_count == 0
+                or self.ordered_coverage_ratio != 1
+                or self.missing_occurrence_count
+                or self.extra_occurrence_count
+                or self.reordered_occurrence_count
+            ):
+                raise ValueError("matched lyrics require complete ordered occurrence evidence")
+        return self
 
 
 class MusicQualityAssessment(StrictModel):
@@ -1277,6 +1444,115 @@ class SongPlan(StrictModel):
     lyric_expression_strategy: LyricExpressionStrategy | None = None
 
 
+class LyricTranslationDraftLine(StrictModel):
+    """One provider-returned translation line keyed to a frozen lyric position."""
+
+    id: str = Field(pattern=r"^s\d{2}l\d{3}$")
+    zh: str = Field(min_length=1, max_length=1000)
+
+
+class LyricTranslationDraft(StrictModel):
+    """The only shape a text model may return for a display translation."""
+
+    lines: list[LyricTranslationDraftLine] = Field(min_length=1, max_length=300)
+
+
+class LyricTranslationLine(StrictModel):
+    id: str = Field(pattern=r"^s\d{2}l\d{3}$")
+    section_index: int = Field(ge=0, le=29)
+    line_index: int = Field(ge=0, le=99)
+    section_name: str = Field(min_length=1, max_length=240)
+    section_role: LyricSectionRole
+    source_text: str = Field(min_length=1, max_length=2000)
+    source_line_sha256: str = Field(min_length=64, max_length=64)
+    translated_text: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def source_hash_matches_text(self) -> "LyricTranslationLine":
+        expected = hashlib.sha256(self.source_text.encode("utf-8")).hexdigest()
+        if self.source_line_sha256 != expected:
+            raise ValueError("source_line_sha256 does not match source_text")
+        expected_id = f"s{self.section_index:02d}l{self.line_index:03d}"
+        if self.id != expected_id:
+            raise ValueError("translation line id does not match its position")
+        return self
+
+
+class LyricTranslationArtifact(StrictModel):
+    """Display-only Chinese translation bound to one immutable English lyric plan.
+
+    This artifact is deliberately project-level.  Music-generation contracts do
+    not reference it, so it can never become sung text by field projection.
+    """
+
+    id: str
+    version: Literal["lyric-translation-v1"] = "lyric-translation-v1"
+    project_id: str
+    run_id: str
+    song_plan_sha256: str = Field(min_length=64, max_length=64)
+    lyrics_source_sha256: str = Field(min_length=64, max_length=64)
+    source_language: Literal["en"] = "en"
+    target_language: Literal["zh-CN"] = "zh-CN"
+    lines: list[LyricTranslationLine] = Field(min_length=1, max_length=300)
+    provider: Literal["minimax_m3", "deepseek"]
+    model: str = Field(min_length=1, max_length=240)
+    prompt_version: Literal["lyrics-zh-display-translation-v1"] = (
+        "lyrics-zh-display-translation-v1"
+    )
+    request_sha256: str = Field(min_length=64, max_length=64)
+    response_sha256: str = Field(min_length=64, max_length=64)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    attempt_count: int = Field(default=1, ge=0, le=2)
+    fallback_from_provider: Literal["minimax_m3"] | None = None
+    created_at: datetime
+    reused_from_translation_id: str | None = None
+    display_only: Literal[True] = True
+    eligible_for_music_generation: Literal[False] = False
+    evidence_boundary: str = Field(min_length=1, max_length=1200)
+
+    @model_validator(mode="after")
+    def translation_lineage_is_coherent(self) -> "LyricTranslationArtifact":
+        positions = [
+            (line.section_index, line.line_index)
+            for line in self.lines
+        ]
+        if positions != sorted(positions):
+            raise ValueError("translation lines must follow the frozen lyric order")
+        expected_ids = [
+            f"s{line.section_index:02d}l{line.line_index:03d}"
+            for line in self.lines
+        ]
+        actual_ids = [line.id for line in self.lines]
+        if actual_ids != expected_ids or len(set(actual_ids)) != len(actual_ids):
+            raise ValueError("translation lines must have unique ordered positional ids")
+        canonical_lines = [
+            {
+                "id": line.id,
+                "section_index": line.section_index,
+                "line_index": line.line_index,
+                "section_name": line.section_name,
+                "section_role": line.section_role,
+                "source_text": line.source_text,
+                "source_line_sha256": line.source_line_sha256,
+            }
+            for line in self.lines
+        ]
+        canonical = json.dumps(
+            canonical_lines,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        expected_source_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if self.lyrics_source_sha256 != expected_source_sha:
+            raise ValueError("lyrics_source_sha256 does not match translation source lines")
+        if self.reused_from_translation_id is not None and self.attempt_count != 0:
+            raise ValueError("reused translations cannot claim a new provider attempt")
+        return self
+
+
 class VocalDesign(StrictModel):
     voice_role: str
     character: str
@@ -1408,7 +1684,19 @@ class UserRevisionBasis(StrictModel):
     instruction: str = Field(min_length=3, max_length=5_000)
     section_names: list[str] = Field(default_factory=list, max_length=12)
     replacement_lyrics: str | None = Field(default=None, min_length=3, max_length=30_000)
+    lyrics_edit_template: str | None = Field(default=None, min_length=3, max_length=30_000)
     selection_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("lyrics_edit_template")
+    @classmethod
+    def normalized_lyrics_edit_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError("lyrics_edit_template must contain at least 3 non-space characters")
+        lyric_edit_directives(normalized)
+        return normalized
 
     @model_validator(mode="after")
     def basis_is_internally_consistent(self) -> "UserRevisionBasis":
@@ -1418,12 +1706,21 @@ class UserRevisionBasis(StrictModel):
             raise ValueError("section_names are only valid for arrangement refinement")
         if self.scope != "lyrics" and self.replacement_lyrics is not None:
             raise ValueError("replacement_lyrics are only valid for lyrics refinement")
+        if self.scope != "lyrics" and self.lyrics_edit_template is not None:
+            raise ValueError("lyrics_edit_template is only valid for lyrics refinement")
+        if self.replacement_lyrics is not None and self.lyrics_edit_template is not None:
+            raise ValueError("replacement_lyrics and lyrics_edit_template are mutually exclusive")
         payload = {
             "scope": self.scope,
             "instruction": self.instruction,
             "section_names": self.section_names,
             "replacement_lyrics": self.replacement_lyrics,
         }
+        # Historical user revisions were hashed before local edit templates
+        # existed.  Keep their selection hashes valid when the optional field
+        # is absent; new templates are included in the frozen hash.
+        if self.lyrics_edit_template is not None:
+            payload["lyrics_edit_template"] = self.lyrics_edit_template
         encoded = json.dumps(
             payload,
             ensure_ascii=False,
@@ -2282,10 +2579,15 @@ class GenerationRouteCandidateEvidence(StrictModel):
     capability_score: float = Field(ge=-100, le=100)
     quality_posterior: float = Field(ge=-12, le=12)
     reliability_posterior: float = Field(ge=-3, le=3)
+    lyrics_fidelity_posterior: float = Field(default=0, ge=-3, le=3)
     uncertainty_penalty: float = Field(default=0, ge=0, le=20)
     total_score: float = Field(ge=-140, le=140)
     quality_evidence_ids: list[str] = Field(default_factory=list, max_length=64)
     reliability_evidence_ids: list[str] = Field(default_factory=list, max_length=128)
+    lyrics_fidelity_evidence_ids: list[str] = Field(
+        default_factory=list,
+        max_length=128,
+    )
     exclusion_code: str | None = Field(default=None, max_length=240)
     reasons: list[str] = Field(default_factory=list, max_length=16)
 
@@ -2358,7 +2660,14 @@ class GenerationJob(StrictModel):
         "V5_5",
     ] = "music_v2"
     route_decision: GenerationRouteDecision | None = None
-    output_format: Literal["mp3_48000_192", "mp3_44100_256", "mp3"] = "mp3_48000_192"
+    output_format: Literal[
+        "mp3_48000_192",
+        "mp3_48000_320",
+        "mp3_44100_256",
+        "mp3",
+        "wav",
+        "provider_original",
+    ] = "mp3_48000_192"
     compiler_version: str = "legacy-unversioned"
     vocal_status: VocalDecision
     duration_mode: GenerationDurationMode = "custom"
@@ -2407,6 +2716,10 @@ class GenerationJob(StrictModel):
     ] = "authorization-binding-v1"
     request_payload: dict[str, object]
     payload_sha256: str = Field(min_length=64, max_length=64)
+    lyrics_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
     request_sha256: str = Field(min_length=64, max_length=64)
     local_idempotency_key_hash: str = Field(min_length=64, max_length=64)
     quote: GenerationQuote
@@ -2501,6 +2814,21 @@ class GenerationJob(StrictModel):
                 raise ValueError("verified Mureka v3 jobs require the frozen n=2 payload")
             if len(self.take_ids) != 2 or len(self.provider_output_ids) != 2:
                 raise ValueError("verified Mureka v3 jobs require both paid outputs")
+        return self
+
+    @model_validator(mode="after")
+    def frozen_suno_lyrics_match_the_payload(self) -> "GenerationJob":
+        if self.adapter != "sunoapi_org":
+            return self
+        prompt = self.request_payload.get("prompt")
+        if self.vocal_status == "required":
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("Suno vocal jobs require frozen submitted lyrics")
+            observed = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            if self.lyrics_sha256 != observed:
+                raise ValueError("Suno submitted lyrics do not match their frozen checksum")
+        elif self.lyrics_sha256 is not None:
+            raise ValueError("Suno instrumental jobs cannot expose a lyrics checksum")
         return self
 
 
@@ -2744,6 +3072,59 @@ class ResumeGenerationBatchRequest(StrictModel):
 
     expected_batch_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     authorize: Literal[True]
+    continue_after_unknown: bool = False
+    acknowledged_unknown_job_ids: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+    )
+    authorized_pending_job_ids: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+    )
+    expected_generation_requests: int | None = Field(default=None, ge=1, le=5)
+    expected_max_paid_outputs: int | None = Field(default=None, ge=1, le=15)
+
+    @field_validator(
+        "acknowledged_unknown_job_ids",
+        "authorized_pending_job_ids",
+    )
+    @classmethod
+    def continuation_job_ids_are_unique(cls, value: list[str]) -> list[str]:
+        if any(not item.strip() or len(item) > 120 for item in value):
+            raise ValueError("continuation job IDs must be non-empty and at most 120 characters")
+        if len(set(value)) != len(value):
+            raise ValueError("continuation job IDs must not contain duplicates")
+        return value
+
+    @model_validator(mode="after")
+    def continuation_confirmation_is_atomic(self) -> "ResumeGenerationBatchRequest":
+        continuation_fields = (
+            self.acknowledged_unknown_job_ids,
+            self.authorized_pending_job_ids,
+            self.expected_generation_requests,
+            self.expected_max_paid_outputs,
+        )
+        if not self.continue_after_unknown:
+            if any(value not in (None, []) for value in continuation_fields):
+                raise ValueError(
+                    "UNKNOWN continuation fields require continue_after_unknown=true"
+                )
+            return self
+        if (
+            not self.acknowledged_unknown_job_ids
+            or not self.authorized_pending_job_ids
+            or self.expected_generation_requests is None
+            or self.expected_max_paid_outputs is None
+        ):
+            raise ValueError(
+                "UNKNOWN continuation requires exact UNKNOWN and pending job sets "
+                "plus request and output limits"
+            )
+        if self.expected_generation_requests != len(self.authorized_pending_job_ids):
+            raise ValueError(
+                "expected_generation_requests must match authorized_pending_job_ids"
+            )
+        return self
 
 
 class GenerationBatchRouteBinding(StrictModel):
@@ -2762,6 +3143,70 @@ class GenerationBatchRouteBinding(StrictModel):
     max_paid_outputs: int = Field(ge=1, le=3)
 
 
+class GenerationBatchContinuationAuthorization(StrictModel):
+    """One auditable permission to skip frozen UNKNOWN jobs in one batch.
+
+    This record never authorizes the acknowledged UNKNOWN jobs themselves.  It
+    only allow-lists the exact jobs that had never been submitted when the user
+    made the additional confirmation.
+    """
+
+    version: Literal["generation-batch-continuation-authorization-v1"] = (
+        "generation-batch-continuation-authorization-v1"
+    )
+    id: str = Field(min_length=1, max_length=120)
+    project_id: str = Field(min_length=1, max_length=120)
+    batch_id: str = Field(min_length=1, max_length=120)
+    batch_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    acknowledged_unknown_job_ids: list[str] = Field(min_length=1, max_length=5)
+    authorized_pending_job_ids: list[str] = Field(min_length=1, max_length=5)
+    authorized_generation_requests: int = Field(ge=1, le=5)
+    authorized_max_paid_outputs: int = Field(ge=1, le=15)
+    request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    authorized_at: datetime
+    authorization_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def authorization_is_canonical_and_hash_bound(
+        self,
+    ) -> "GenerationBatchContinuationAuthorization":
+        if self.acknowledged_unknown_job_ids != sorted(
+            set(self.acknowledged_unknown_job_ids)
+        ):
+            raise ValueError("acknowledged UNKNOWN job IDs must be unique and sorted")
+        if self.authorized_pending_job_ids != sorted(
+            set(self.authorized_pending_job_ids)
+        ):
+            raise ValueError("authorized pending job IDs must be unique and sorted")
+        if self.authorized_generation_requests != len(
+            self.authorized_pending_job_ids
+        ):
+            raise ValueError("authorized request count must match the pending allow-list")
+        seed = {
+            "version": self.version,
+            "id": self.id,
+            "project_id": self.project_id,
+            "batch_id": self.batch_id,
+            "batch_preview_sha256": self.batch_preview_sha256,
+            "acknowledged_unknown_job_ids": self.acknowledged_unknown_job_ids,
+            "authorized_pending_job_ids": self.authorized_pending_job_ids,
+            "authorized_generation_requests": self.authorized_generation_requests,
+            "authorized_max_paid_outputs": self.authorized_max_paid_outputs,
+            "request_sha256": self.request_sha256,
+            "authorized_at": self.authorized_at.isoformat(),
+        }
+        encoded = json.dumps(
+            seed,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != self.authorization_sha256:
+            raise ValueError("continuation authorization integrity hash does not match")
+        return self
+
+
 class GenerationBatch(StrictModel):
     version: Literal["generation-batch-v1"] = "generation-batch-v1"
     id: str
@@ -2776,6 +3221,10 @@ class GenerationBatch(StrictModel):
     job_ids: list[str] = Field(min_length=1, max_length=5)
     total_generation_requests: int = Field(ge=1, le=5)
     total_paid_outputs: int = Field(ge=1, le=15)
+    continuation_authorizations: list[GenerationBatchContinuationAuthorization] = Field(
+        default_factory=list,
+        max_length=5,
+    )
     status: Literal[
         "AUTHORIZED",
         "RUNNING",
@@ -2869,6 +3318,39 @@ class RevalidateQuarantinedAudioRequest(StrictModel):
     expected_request_sha256: str = Field(min_length=64, max_length=64)
 
 
+class ReleasePackageRequest(StrictModel):
+    """Creator-supplied metadata for one local release-preparation package.
+
+    This is deliberately an attestation, not a claim that the application has
+    cleared commercial rights or registered a copyright.
+    """
+
+    expected_take_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    release_title: str = Field(min_length=1, max_length=160)
+    rights_holder: str = Field(min_length=1, max_length=160)
+    composer: str = Field(min_length=1, max_length=160)
+    lyricist: str | None = Field(default=None, max_length=160)
+    performer: str | None = Field(default=None, max_length=160)
+    intended_platforms: list[
+        Literal[
+            "douyin_soda",
+            "netease_cloud_music",
+            "qq_music",
+            "other_distributor",
+        ]
+    ] = Field(min_length=1, max_length=4)
+    commercial_rights_attested: Literal[True]
+    source_rights_attested: Literal[True]
+
+    @field_validator("intended_platforms")
+    @classmethod
+    def intended_platforms_are_unique(cls, value: list[str]) -> list[str]:
+        unique = list(dict.fromkeys(value))
+        if len(unique) != len(value):
+            raise ValueError("intended platforms must not repeat")
+        return unique
+
+
 class GenerationTake(StrictModel):
     id: str
     project_id: str
@@ -2896,10 +3378,32 @@ class GenerationTake(StrictModel):
     sample_rate_hz: int | None = Field(default=None, gt=0)
     channels: int | None = Field(default=None, ge=1, le=8)
     bitrate_bps: int | None = Field(default=None, gt=0)
+    audio_qc: AudioQcReport | None = None
+    lyrics_fidelity: SunoLyricsFidelityReport | None = None
     deterministic_audio_analysis: DeterministicAudioAnalysis | None = None
     quality_assessment: MusicQualityAssessment | None = None
     imported_at: datetime
     evaluation: TakeEvaluation | None = None
+
+    @model_validator(mode="after")
+    def audio_qc_is_bound_to_this_take(self) -> "GenerationTake":
+        if self.audio_qc is None:
+            return self
+        if self.audio_qc.sha256 != self.sha256:
+            raise ValueError("audio QC checksum does not match the Take")
+        if self.audio_qc.file_size_bytes != self.size_bytes:
+            raise ValueError("audio QC file size does not match the Take")
+        return self
+
+    @model_validator(mode="after")
+    def lyrics_fidelity_is_bound_to_this_take(self) -> "GenerationTake":
+        if self.lyrics_fidelity is None:
+            return self
+        if self.adapter != "sunoapi_org":
+            raise ValueError("Suno lyric fidelity evidence requires a Suno Take")
+        if self.provider_job_id != self.lyrics_fidelity.provider_audio_id:
+            raise ValueError("Suno lyric fidelity evidence is bound to another audio ID")
+        return self
 
 
 class AudioEvidenceMarker(StrictModel):
@@ -3073,7 +3577,7 @@ class UpdatePersonalTasteSignalRequest(StrictModel):
 
 
 class CreativeProject(StrictModel):
-    schema_version: Literal[14] = 14
+    schema_version: Literal[17] = 17
     id: str
     revision: int = Field(default=1, ge=1)
     status: ProjectStatus = "DRAFT"
@@ -3092,6 +3596,10 @@ class CreativeProject(StrictModel):
     take_acceptance: list[TakeAcceptanceAssessment] = Field(default_factory=list)
     taste_evidence: list[TasteEvidence] = Field(default_factory=list)
     take_comparisons: list[TakeComparisonEvidence] = Field(default_factory=list)
+    lyric_translations: list[LyricTranslationArtifact] = Field(
+        default_factory=list,
+        max_length=100,
+    )
     generation_reconciliations: list[GenerationReconciliationRecord] = Field(
         default_factory=list
     )

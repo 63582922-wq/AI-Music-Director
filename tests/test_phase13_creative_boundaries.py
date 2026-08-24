@@ -438,6 +438,8 @@ def test_music_compiler_compacts_duplicate_context_with_traceable_provenance() -
         "creative_work_order",
         "creative_source_evidence",
     ]
+    assert "creative anchors" in compiler_prompt["context_provenance"]["creative_priority"]
+    assert "Do not add piano" in compiler_prompt["context_provenance"]["creative_priority"]
     assert asset.id in compiler_prompt["creative_contract"]["active_source_ids"]
     assert len(captured_prompts["Music Compiler"]) <= int(len(expanded_prompt) * 0.60)
 

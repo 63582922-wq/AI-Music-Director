@@ -14,8 +14,10 @@ from .credentials import MacOSKeychainCredentialStore
 
 STABILITY_BASE_URL = "https://api.stability.ai"
 STABLE_AUDIO_MODEL_ID = "stable-audio-3"
-STABLE_AUDIO_OUTPUT_FORMAT = "mp3"
-STABLE_AUDIO_COMPILER_VERSION = "stable-audio-intent-v1"
+STABLE_AUDIO_OUTPUT_FORMAT = "wav"
+STABLE_AUDIO_WAV_SAFE_DURATION_MS = 360_000
+STABLE_AUDIO_LEGACY_COMPILER_VERSION = "stable-audio-intent-v1"
+STABLE_AUDIO_COMPILER_VERSION = "stable-audio-intent-v2"
 STABILITY_KEYCHAIN_SERVICE = "com.cft.ai-music-director.stability-api-key"
 STABILITY_ENVIRONMENT_VARIABLE = "STABILITY_API_KEY"
 STABLE_AUDIO_CREDITS_PER_GENERATION = 26
@@ -200,7 +202,14 @@ class StableAudioAdapter:
             raise StableAudioAmbiguousSubmissionError(
                 "Stable Audio accepted the request without a recoverable generation ID"
             )
-        audio, content_type = await self._wait_for_result(api_key, generation_id)
+        requested_output_format = str(
+            payload.get("output_format") or STABLE_AUDIO_OUTPUT_FORMAT
+        ).strip().lower()
+        audio, content_type = await self._wait_for_result(
+            api_key,
+            generation_id,
+            requested_output_format=requested_output_format,
+        )
         return StableAudioResult(
             audio_bytes=audio,
             generation_id=generation_id,
@@ -208,7 +217,13 @@ class StableAudioAdapter:
             received_at=datetime.now(timezone.utc),
         )
 
-    async def _wait_for_result(self, api_key: str, generation_id: str) -> tuple[bytes, str]:
+    async def _wait_for_result(
+        self,
+        api_key: str,
+        generation_id: str,
+        *,
+        requested_output_format: str,
+    ) -> tuple[bytes, str]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._result_timeout_seconds
         while loop.time() < deadline:
@@ -231,7 +246,14 @@ class StableAudioAdapter:
                         code="INVALID_AUDIO_RESPONSE",
                         trace_id=generation_id,
                     )
-                return audio, response.headers.get("content-type", "audio/mpeg")
+                fallback_content_type = (
+                    "audio/wav"
+                    if requested_output_format == "wav"
+                    else "audio/mpeg"
+                )
+                return audio, response.headers.get(
+                    "content-type", fallback_content_type
+                )
             if 400 <= response.status_code < 500:
                 code, message = _safe_stability_error(response, api_key, "STABLE_AUDIO_RESULT_REJECTED")
                 raise StableAudioError(
@@ -294,9 +316,11 @@ __all__ = [
     "STABILITY_BASE_URL",
     "STABILITY_KEYCHAIN_SERVICE",
     "STABLE_AUDIO_COMPILER_VERSION",
+    "STABLE_AUDIO_LEGACY_COMPILER_VERSION",
     "STABLE_AUDIO_CREDITS_PER_GENERATION",
     "STABLE_AUDIO_MODEL_ID",
     "STABLE_AUDIO_OUTPUT_FORMAT",
+    "STABLE_AUDIO_WAV_SAFE_DURATION_MS",
     "StableAudioAdapter",
     "StableAudioAmbiguousSubmissionError",
     "StableAudioCredentialMissingError",

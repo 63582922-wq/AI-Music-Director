@@ -14,7 +14,11 @@ from .credentials import MacOSKeychainCredentialStore
 
 ELEVEN_MUSIC_BASE_URL = "https://api.elevenlabs.io"
 ELEVEN_MUSIC_MODEL_ID = "music_v2"
-ELEVEN_MUSIC_OUTPUT_FORMAT = "mp3_48000_192"
+ELEVEN_MUSIC_OUTPUT_FORMAT = "mp3_48000_320"
+ELEVEN_MUSIC_COMPATIBLE_OUTPUT_FORMATS = {
+    "mp3_48000_192",
+    "mp3_48000_320",
+}
 ELEVEN_MUSIC_KEYCHAIN_SERVICE = "com.cft.ai-music-director.eleven-music-api-key"
 ELEVEN_MUSIC_ENVIRONMENT_VARIABLE = "ELEVENLABS_API_KEY"
 MAX_MUSIC_RESPONSE_BYTES = 100 * 1024 * 1024
@@ -225,16 +229,24 @@ class ElevenMusicAdapter:
             verified_at=datetime.now(timezone.utc),
         )
 
-    async def compose(self, payload: Mapping[str, Any]) -> ElevenMusicAudioResult:
+    async def compose(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        output_format: str | None = None,
+    ) -> ElevenMusicAudioResult:
         """Submit one paid compose request and return the raw response artifacts."""
 
         _validate_compose_payload(payload)
+        requested_output_format = output_format or ELEVEN_MUSIC_OUTPUT_FORMAT
+        if requested_output_format not in ELEVEN_MUSIC_COMPATIBLE_OUTPUT_FORMATS:
+            raise ValueError("unsupported Eleven Music output format")
         api_key = self._required_api_key()
         try:
             async with self._client(api_key, self._compose_timeout_seconds) as client:
                 response = await client.post(
                     "/v1/music",
-                    params={"output_format": ELEVEN_MUSIC_OUTPUT_FORMAT},
+                    params={"output_format": requested_output_format},
                     json=dict(payload),
                 )
         except (httpx.RequestError, TimeoutError, OSError) as exc:
@@ -350,6 +362,7 @@ def _safe_provider_error(response: httpx.Response, api_key: str) -> tuple[str, s
 __all__ = [
     "ELEVEN_MUSIC_BASE_URL",
     "ELEVEN_MUSIC_ENVIRONMENT_VARIABLE",
+    "ELEVEN_MUSIC_COMPATIBLE_OUTPUT_FORMATS",
     "ELEVEN_MUSIC_KEYCHAIN_SERVICE",
     "ELEVEN_MUSIC_MODEL_ID",
     "ELEVEN_MUSIC_OUTPUT_FORMAT",

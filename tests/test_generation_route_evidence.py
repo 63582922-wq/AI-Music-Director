@@ -7,6 +7,7 @@ import pytest
 
 from app.backend.music_director.generation_route_evidence import (
     GenerationJobEvidence,
+    LyricsFidelityEvidence,
     RouteTaskBucket,
     RouteTaskContext,
     TakeEvaluationEvidence,
@@ -87,6 +88,26 @@ def job(
         outcome=outcome,  # type: ignore[arg-type]
         outcome_reason=f"{outcome} fixture",
         model_id=model_id,
+    )
+
+
+def lyric(
+    evidence_id: str,
+    *,
+    status: str,
+    adapter: str = "sunoapi_org",
+    model_id: str | None = "V5",
+    bucket: RouteTaskBucket = BUCKET,
+    contract_bound: bool = True,
+) -> LyricsFidelityEvidence:
+    return LyricsFidelityEvidence(
+        evidence_id=evidence_id,
+        take_id=f"take-{evidence_id}",
+        adapter=adapter,
+        model_id=model_id,
+        task_bucket=bucket,
+        status=status,  # type: ignore[arg-type]
+        contract_bound=contract_bound,
     )
 
 
@@ -179,7 +200,34 @@ def test_q_and_r_components_remain_inside_their_declared_bounds() -> None:
 
     assert 0 < result.quality.score <= 12
     assert 0 < result.reliability.score <= 3
-    assert result.version == "generation-route-evidence-v1"
+    assert result.version == "generation-route-evidence-v2"
+
+
+def test_lyrics_fidelity_is_a_separate_small_recoverable_posterior() -> None:
+    result = score_candidate_route(
+        adapter="sunoapi_org",
+        model_id="V5",
+        context=TARGET,
+        evaluations=(),
+        jobs=(),
+        lyrics=(
+            lyric("deviated-a", status="DEVIATED"),
+            lyric("deviated-b", status="DEVIATED"),
+            lyric("unavailable", status="UNAVAILABLE"),
+            lyric("wrong-model", status="MATCHED", model_id="V4_5"),
+            lyric("unbound", status="MATCHED", contract_bound=False),
+        ),
+    )
+
+    # beta(2,2) posterior: 6 * ((0 + 2) / (0 + 2 + 4) - .5) = -1
+    assert result.lyrics_fidelity.score == pytest.approx(-1)
+    assert result.total_delta == pytest.approx(-1)
+    assert result.lyrics_fidelity.evidence_ids == ("deviated-a", "deviated-b")
+    assert {item.code for item in result.lyrics_fidelity.exclusions} == {
+        "LYRICS_EVIDENCE_UNAVAILABLE",
+        "DIFFERENT_MODEL",
+        "LYRICS_CONTRACT_MISMATCH",
+    }
 
 
 def test_reliability_beta_posterior_uses_only_same_bucket_deterministic_outcomes() -> None:

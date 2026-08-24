@@ -25,11 +25,14 @@ from app.backend.music_director.generation_reconciliation import (
 from app.backend.music_director.generation import canonical_sha256
 from app.backend.music_director.mureka_music_adapter import (
     MUREKA_COMPILER_VERSION,
+    MUREKA_LEGACY_COMPILER_VERSION,
+    MUREKA_MAX_MP3_AUDIO_BYTES,
     MUREKA_MAX_PROMPT_CHARACTERS,
     MUREKA_MAX_PROMPT_UTF8_BYTES,
     MurekaMusicAdapter,
     MurekaMusicChoiceAudio,
     MurekaMusicPayloadError,
+    MurekaMusicRecoveryRequiredError,
     _mureka_audio_choice,
     _mureka_audio_choices,
     _validate_generation_payload,
@@ -186,6 +189,276 @@ def test_choice_parser_preserves_ids_indexes_and_duration_units(
     first_url, first_duration = _mureka_audio_choice(task)
     assert first_url.endswith("/a.mp3")
     assert first_duration == normalize_mureka_duration_ms(raw_duration)
+
+
+def test_choice_parser_prefers_provider_lossless_asset_urls() -> None:
+    task = {
+        "id": "offline-lossless-task",
+        "choices": [
+            {
+                "index": 0,
+                "id": "lossless-output",
+                "url": "https://cdn.mureka.test/output-generic.mp3",
+                "mp3_url": "https://cdn.mureka.test/output.mp3",
+                "wav_url": "https://cdn.mureka.test/output.wav",
+                "flac_url": "https://cdn.mureka.test/output.flac",
+                "duration": 10_000,
+            }
+        ],
+    }
+
+    record = _mureka_audio_choices(task)[0]
+
+    assert record.url.endswith("/output.flac")
+    assert record.expected_codec == "FLAC"
+
+
+def test_historical_v3_mp3_job_does_not_upgrade_to_available_wav() -> None:
+    assert MUREKA_LEGACY_COMPILER_VERSION == "mureka-music-intent-v3"
+    task = {
+        "id": "historical-v3-task",
+        "choices": [
+            {
+                "index": 0,
+                "id": "historical-output",
+                "mp3_url": "https://cdn.mureka.test/historical.mp3",
+                "wav_url": "https://cdn.mureka.test/historical.wav",
+                "duration": 10_000,
+            }
+        ],
+    }
+
+    record = _mureka_audio_choices(task, preferred_output_format="mp3")[0]
+
+    assert record.url.endswith("/historical.mp3")
+    assert record.expected_codec == "MP3"
+
+
+def test_historical_v3_recovery_downloads_mp3_only_when_wav_is_available() -> None:
+    requests: list[tuple[str, str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/instrumental/query/historical-v3-task":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "historical-v3-task",
+                    "status": "succeeded",
+                    "choices": [
+                        {
+                            "index": index,
+                            "id": f"historical-output-{index}",
+                            "mp3_url": f"https://cdn.mureka.test/{index}.mp3",
+                            "wav_url": f"https://cdn.mureka.test/{index}.wav",
+                            "duration": 10_000,
+                        }
+                        for index in range(2)
+                    ],
+                },
+            )
+        if request.url.path in {"/0.mp3", "/1.mp3"}:
+            return httpx.Response(
+                200,
+                content=f"ID3-{request.url.path}".encode(),
+                headers={"content-type": "audio/mpeg"},
+            )
+        raise AssertionError(f"historical recovery must not fetch {request.url.path}")
+
+    adapter = MurekaMusicAdapter(
+        credential_reader=lambda: "offline-only-key",
+        transport=httpx.MockTransport(handler),
+        base_url="https://mureka.test",
+        poll_interval_seconds=0,
+    )
+
+    result = asyncio.run(
+        adapter.recover_task(
+            "historical-v3-task",
+            vocal_request=False,
+            expected_output_count=2,
+            preferred_output_format="mp3",
+        )
+    )
+
+    assert [choice.expected_codec for choice in result.choices] == ["MP3", "MP3"]
+    assert requests == [
+        ("GET", "/v1/instrumental/query/historical-v3-task"),
+        ("GET", "/0.mp3"),
+        ("GET", "/1.mp3"),
+    ]
+
+
+def test_paid_outputs_download_sequentially_to_bound_live_body_memory() -> None:
+    state = {"active": 0, "peak": 0}
+
+    class ObservedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            try:
+                await asyncio.sleep(0)
+                yield b"ID3-offline-mureka"
+            finally:
+                state["active"] -= 1
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/instrumental/query/bounded-task":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "bounded-task",
+                    "status": "succeeded",
+                    "choices": [
+                        {
+                            "index": index,
+                            "id": f"bounded-output-{index}",
+                            "mp3_url": f"https://cdn.mureka.test/{index}.mp3",
+                            "duration": 10_000,
+                        }
+                        for index in range(2)
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            stream=ObservedStream(),
+            headers={"content-type": "audio/mpeg"},
+        )
+
+    adapter = MurekaMusicAdapter(
+        credential_reader=lambda: "offline-only-key",
+        transport=httpx.MockTransport(handler),
+        base_url="https://mureka.test",
+        poll_interval_seconds=0,
+    )
+
+    result = asyncio.run(
+        adapter.recover_task(
+            "bounded-task",
+            vocal_request=False,
+            expected_output_count=2,
+            preferred_output_format="mp3",
+        )
+    )
+
+    assert len(result.choices) == 2
+    assert state == {"active": 0, "peak": 1}
+
+
+def test_declared_oversized_mp3_is_rejected_before_stream_iteration() -> None:
+    state = {"iterated": False}
+
+    class NeverReadStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            state["iterated"] = True
+            yield b"must-not-be-read"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/instrumental/query/oversized-task":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "oversized-task",
+                    "status": "succeeded",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "id": "oversized-output",
+                            "mp3_url": "https://cdn.mureka.test/oversized.mp3",
+                            "duration": 600_000,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            stream=NeverReadStream(),
+            headers={
+                "content-type": "audio/mpeg",
+                "content-length": str(MUREKA_MAX_MP3_AUDIO_BYTES + 1),
+            },
+        )
+
+    adapter = MurekaMusicAdapter(
+        credential_reader=lambda: "offline-only-key",
+        transport=httpx.MockTransport(handler),
+        base_url="https://mureka.test",
+        poll_interval_seconds=0,
+    )
+
+    with pytest.raises(
+        MurekaMusicRecoveryRequiredError,
+        match="every paid output was not downloaded",
+    ):
+        asyncio.run(
+            adapter.recover_task(
+                "oversized-task",
+                vocal_request=False,
+                expected_output_count=1,
+                preferred_output_format="mp3",
+            )
+        )
+
+    assert state["iterated"] is False
+
+
+def test_stream_without_content_length_stops_at_incremental_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = {"chunks_yielded": 0}
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in (b"12345", b"67890"):
+                state["chunks_yielded"] += 1
+                yield chunk
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/instrumental/query/chunked-task":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chunked-task",
+                    "status": "succeeded",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "id": "chunked-output",
+                            "mp3_url": "https://cdn.mureka.test/chunked.mp3",
+                            "duration": 10_000,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            stream=ChunkedStream(),
+            headers={"content-type": "audio/mpeg"},
+        )
+
+    monkeypatch.setattr(
+        "app.backend.music_director.mureka_music_adapter.MUREKA_MAX_MP3_AUDIO_BYTES",
+        8,
+    )
+    adapter = MurekaMusicAdapter(
+        credential_reader=lambda: "offline-only-key",
+        transport=httpx.MockTransport(handler),
+        base_url="https://mureka.test",
+        poll_interval_seconds=0,
+    )
+
+    with pytest.raises(MurekaMusicRecoveryRequiredError):
+        asyncio.run(
+            adapter.recover_task(
+                "chunked-task",
+                vocal_request=False,
+                expected_output_count=1,
+                preferred_output_format="mp3",
+            )
+        )
+
+    assert state["chunks_yielded"] == 2
 
 
 def test_mock_transport_observes_task_before_any_query_and_returns_all_choices() -> None:
@@ -601,7 +874,7 @@ def test_builder_removes_promoted_file_if_take_validation_fails(
     )
     project_id, run_id = _create_project_and_run(service)
     job = _create_mureka_job(service, project_id, run_id)
-    original_store = service.audio_store.store_generated_provider_mp3
+    original_store = service.audio_store.store_generated_provider_audio
     stored_path: dict[str, str] = {}
 
     def store_with_invalid_metadata(*args, **kwargs):
@@ -611,7 +884,7 @@ def test_builder_removes_promoted_file_if_take_validation_fails(
 
     monkeypatch.setattr(
         service.audio_store,
-        "store_generated_provider_mp3",
+        "store_generated_provider_audio",
         store_with_invalid_metadata,
     )
     choice = MurekaMusicChoiceAudio(

@@ -41,6 +41,9 @@ from app.backend.music_director.sunoapi_adapter import (
     SunoApiAmbiguousSubmissionError,
     SunoApiGenerationResult,
     SunoApiProviderTerminalError,
+    SunoApiRecordedTrack,
+    SunoApiTimestampedLyricSegment,
+    SunoApiTimestampedLyrics,
     SunoApiRecoveryRequiredError,
     SunoApiTrackAudio,
 )
@@ -85,13 +88,19 @@ def _short_mp3(frequency: int) -> bytes:
     return generated.stdout
 
 
-def _track(song_id: str, audio_bytes: bytes) -> SunoApiTrackAudio:
+def _track(
+    song_id: str,
+    audio_bytes: bytes,
+    *,
+    provider_prompt: str | None = None,
+) -> SunoApiTrackAudio:
     return SunoApiTrackAudio(
         audio_bytes=audio_bytes,
         song_id=song_id,
         provider_duration_ms=None,
         content_type="audio/mpeg",
         source_url=f"https://cdn.sunoapi.test/{song_id}.mp3",
+        provider_prompt=provider_prompt,
     )
 
 
@@ -151,6 +160,56 @@ class _OfflineSunoApiAdapter:
         return _result(self.first_track, self.second_track)
 
 
+class _OfflineSunoLyricsAdapter(_OfflineSunoApiAdapter):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.timestamped: dict[str, tuple[str, ...]] = {}
+        self.lyrics_calls: list[tuple[str, str]] = []
+
+    async def get_recorded_tracks(
+        self,
+        task_id: str,
+    ) -> tuple[SunoApiRecordedTrack, ...]:
+        assert task_id == TASK_ID
+        return (
+            SunoApiRecordedTrack(
+                song_id=self.first_track.song_id,
+                provider_prompt=self.first_track.provider_prompt,
+                provider_tags=None,
+            ),
+            SunoApiRecordedTrack(
+                song_id=self.second_track.song_id,
+                provider_prompt=self.second_track.provider_prompt,
+                provider_tags=None,
+            ),
+        )
+
+    async def get_timestamped_lyrics(
+        self,
+        task_id: str,
+        audio_id: str,
+    ) -> SunoApiTimestampedLyrics:
+        self.lyrics_calls.append((task_id, audio_id))
+        assert task_id == TASK_ID
+        lines = self.timestamped[audio_id]
+        return SunoApiTimestampedLyrics(
+            task_id=task_id,
+            audio_id=audio_id,
+            segments=tuple(
+                SunoApiTimestampedLyricSegment(
+                    text=line,
+                    start_seconds=float(index),
+                    end_seconds=float(index) + 0.8,
+                    alignment_succeeded=True,
+                )
+                for index, line in enumerate(lines)
+            ),
+            provider_alignment_value=0.5,
+            response_sha256=("a" if audio_id == "song-a" else "b") * 64,
+            received_at=datetime.now(timezone.utc),
+        )
+
+
 def _selected_service(
     tmp_path: Path,
     adapter: _OfflineSunoApiAdapter,
@@ -168,6 +227,35 @@ def _selected_service(
             intent="原创器乐作品",
             vocals="instrumental",
             target_duration_seconds=30,
+        )
+    )
+    run = service.create_run(project.id, StartRunRequest(engine="heuristic"))
+    completed = asyncio.run(service.execute_run(project.id, run.id))
+    assert completed.status == "SUCCEEDED"
+    service.select_run(project.id, SelectRunRequest(run_id=run.id))
+    return service, project.id, run.id
+
+
+def _selected_vocal_service(
+    tmp_path: Path,
+    adapter: _OfflineSunoApiAdapter,
+) -> tuple[MusicDirectorService, str, str]:
+    service = MusicDirectorService(
+        JsonProjectRepository(tmp_path / "projects"),
+        audio_store=AudioAssetStore(tmp_path / "audio"),
+        sunoapi_adapter=adapter,  # type: ignore[arg-type]
+    )
+    project = service.create_project(
+        CreateProjectRequest(
+            title="Offline Suno lyric evidence",
+            inspiration="用具体生活细节写一首失去以后重新站起来的中文歌",
+            creation_mode="vocal_song",
+            intent="原创中文人声作品",
+            vocals="vocal",
+            lyrics_language="中文",
+            lyrics_seed="灯还亮着\n房间空了一半\n我学着重新站立",
+            vocal_preference="female_lead",
+            target_duration_seconds=180,
         )
     )
     run = service.create_run(project.id, StartRunRequest(engine="heuristic"))
@@ -356,6 +444,75 @@ def test_successful_compose_preserves_both_physical_paid_outputs(
         ),
     )
     assert second_marker.take_id == finished.take_ids[1]
+
+
+def test_vocal_outputs_store_separate_matched_and_deviated_lyrics_evidence(
+    tmp_path: Path,
+) -> None:
+    adapter = _OfflineSunoLyricsAdapter(
+        first_track=_track("song-a", _short_mp3(440)),
+        second_track=_track("song-b", _short_mp3(660)),
+        fail_after_first_download=False,
+    )
+    service, project_id, run_id = _selected_vocal_service(tmp_path, adapter)
+    job = _claimed_job(service, project_id, run_id)
+    prompt = job.request_payload["prompt"]
+    assert isinstance(prompt, str)
+    sung_lines = tuple(
+        line.strip()
+        for line in prompt.splitlines()
+        if line.strip() and not line.strip().startswith("[")
+    )
+    assert len(sung_lines) >= 3
+    adapter.first_track = _track(
+        "song-a",
+        adapter.first_track.audio_bytes,
+        provider_prompt=prompt,
+    )
+    adapter.second_track = _track(
+        "song-b",
+        adapter.second_track.audio_bytes,
+        provider_prompt=prompt,
+    )
+    adapter.timestamped = {
+        "song-a": sung_lines,
+        "song-b": (sung_lines[-1], sung_lines[0], sung_lines[0]),
+    }
+
+    finished = asyncio.run(service.execute_generation_job(job.id))
+    assert finished.status == "VERIFIED"
+    project = service.get_project(project_id)
+    takes = {
+        take.provider_job_id: take
+        for take in project.takes
+        if take.generation_job_id == job.id
+    }
+
+    assert takes["song-a"].lyrics_fidelity is not None
+    assert takes["song-a"].lyrics_fidelity.status == "MATCHED"
+    assert takes["song-a"].lyrics_fidelity.ordered_coverage_ratio == 1
+    assert takes["song-b"].lyrics_fidelity is not None
+    assert takes["song-b"].lyrics_fidelity.status == "DEVIATED"
+    assert takes["song-b"].lyrics_fidelity.missing_occurrence_count > 0
+    assert takes["song-b"].lyrics_fidelity.reordered_occurrence_count > 0
+    assert adapter.compose_calls == 1
+    assert adapter.lyrics_calls == [(TASK_ID, "song-a"), (TASK_ID, "song-b")]
+
+    original_service = main.service
+    main.service = service
+    try:
+        with TestClient(main.app) as client:
+            response = client.post(
+                f"/api/generation-jobs/{job.id}/verify-lyrics"
+            )
+        assert response.status_code == 200
+        assert [item["lyrics_fidelity"]["status"] for item in response.json()] == [
+            "MATCHED",
+            "DEVIATED",
+        ]
+    finally:
+        main.service = original_service
+    assert adapter.compose_calls == 1
 
 
 def test_paid_output_analysis_failure_is_isolated_from_its_sibling(

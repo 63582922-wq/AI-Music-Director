@@ -37,6 +37,12 @@ _PROVIDER_ROLE_PREFIX = re.compile(
     r"\s*[:：]\s*(?P<text>.*)$",
     re.IGNORECASE,
 )
+_LYRIC_EDIT_MARKER = re.compile(
+    r'^(?:“(?P<cjk_double>[^“”\n]{3,500})”|'
+    r'「(?P<cjk_corner>[^「」\n]{3,500})」|'
+    r'『(?P<cjk_white>[^『』\n]{3,500})』|'
+    r'"(?P<ascii>[^"]{3,500})")$'
+)
 
 
 @dataclass(frozen=True)
@@ -80,6 +86,30 @@ class ProviderLyricLine:
     source: str
     text: str
     role: str | None = None
+
+
+def lyric_edit_marker_text(line: str) -> str | None:
+    """Return the instruction from a standalone quoted lyric edit marker."""
+
+    match = _LYRIC_EDIT_MARKER.fullmatch(line.strip())
+    if match is None:
+        return None
+    return next(value.strip() for value in match.groupdict().values() if value)
+
+
+def lyric_edit_directives(template: str) -> tuple[str, ...]:
+    """Validate and extract local lyric edit instructions from a template."""
+
+    directives = tuple(
+        directive
+        for line in template.splitlines()
+        if (directive := lyric_edit_marker_text(line)) is not None
+    )
+    if not directives:
+        raise ValueError(
+            "lyrics_edit_template must contain at least one standalone quoted instruction line"
+        )
+    return directives
 
 
 def normalize_provider_lyric_line(line: str) -> ProviderLyricLine:
